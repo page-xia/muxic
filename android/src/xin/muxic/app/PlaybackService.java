@@ -17,6 +17,7 @@ import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.util.Log;
 
 import java.io.InputStream;
 import java.net.HttpURLConnection;
@@ -36,11 +37,12 @@ import java.util.concurrent.Executors;
 public class PlaybackService extends Service {
 
     private static final String CHANNEL = "playback";
+    private static final String TAG = "MusicPlayback";
     private static final int NOTIFY_ID = 1001;
     private static final String CMD = "xin.muxic.app.CMD";
 
     static PlaybackService INSTANCE;
-    private static String pendingTitle = "音乐广场";
+    private static String pendingTitle = "";
     private static String pendingArtist = "";
     private static String pendingCover = "";
     private static long pendingDurationMs = 0;
@@ -50,7 +52,7 @@ public class PlaybackService extends Service {
     private PowerManager.WakeLock wake;
     private WifiManager.WifiLock wifi;
     private MediaSession session;
-    private String title = "音乐广场";
+    private String title = "";
     private String artist = "";
     private String coverUrl = "";
     private long durationMs = 0;
@@ -111,17 +113,24 @@ public class PlaybackService extends Service {
                 HttpURLConnection conn = null;
                 InputStream in = null;
                 try {
-                    conn = (HttpURLConnection) new URL(url).openConnection();
+                    // 相对/协议相对封面都要能解析，否则 new URL 直接抛，通知栏永远没图
+                    String u = url.startsWith("//") ? "https:" + url
+                            : url.startsWith("/") ? MainActivity.HOME + url.substring(1) : url;
+                    conn = (HttpURLConnection) new URL(u).openConnection();
                     conn.setConnectTimeout(8000);
                     conn.setReadTimeout(8000);
                     conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+                    conn.setRequestProperty("Referer", MainActivity.HOME.substring(0, MainActivity.HOME.length() - 1) + "/");
                     in = conn.getInputStream();
                     Bitmap bmp = BitmapFactory.decodeStream(in);
                     if (bmp != null && coverUrl.equals(url)) {
                         artwork = bmp;
                         refreshNotification();
+                    } else if (bmp == null) {
+                        Log.w(TAG, "cover decode failed: " + u);
                     }
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    Log.w(TAG, "cover load failed: " + url + " (" + e + ")");
                 } finally {
                     try { if (in != null) in.close(); } catch (Exception ignored) { }
                     if (conn != null) conn.disconnect();
@@ -276,9 +285,15 @@ public class PlaybackService extends Service {
         if (session == null) return;
         MediaMetadata.Builder meta = new MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-                .putString(MediaMetadata.METADATA_KEY_ARTIST, artist);
+                .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, title)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
+                .putString(MediaMetadata.METADATA_KEY_ALBUM, artist);
         if (durationMs > 0) meta.putLong(MediaMetadata.METADATA_KEY_DURATION, durationMs);
-        if (artwork != null) meta.putBitmap(MediaMetadata.METADATA_KEY_ART, artwork);
+        if (artwork != null) {
+            // 各家 ROM 读的键不一样，两个都塞，封面才不会时有时无
+            meta.putBitmap(MediaMetadata.METADATA_KEY_ART, artwork);
+            meta.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, artwork);
+        }
         session.setMetadata(meta.build());
         session.setPlaybackState(new PlaybackState.Builder()
                 .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE

@@ -22,9 +22,26 @@ OUT = ROOT / "build"
 JAVA_HOME = os.environ.get("JAVA_HOME", r"C:\Program Files\Java\jdk-11")
 
 KS = ROOT / "keystore.jks"
-KS_PASS = os.environ.get("KS_PASS", "change-me")   # 不要提交真实口令
 KS_ALIAS = "music"
-APK_NAME = "music-square-1.3.0.apk"
+
+
+def load_env(path):
+    """读 .env（KEY=VALUE，忽略注释/空行），不引入额外依赖。"""
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+load_env(ROOT.parent / ".env")
+KS_PASS = os.environ.get("KS_PASS", "change-me")   # 不要提交真实口令
+# 仓库里的域名是占位符；打包时用 .env 里的 MUSIC_HOST 注入，别把它写回源码
+HOST = os.environ.get("MUSIC_HOST", "music.example.com")
+APK_NAME = os.environ.get("APK_NAME", "muxic.apk")
 
 
 def run(cmd):
@@ -59,8 +76,15 @@ def main():
          "--target-sdk-version", "34",
          "--auto-add-overlay"])
 
-    # 3) 编译 Java
-    sources = [str(p) for p in (ROOT / "src").rglob("*.java")]
+    # 3) 编译 Java（先把 src 复制一份，把占位域名换成真实域名，源码本身保持脱敏）
+    src_dir = OUT / "src"
+    shutil.copytree(ROOT / "src", src_dir)
+    if HOST != "music.example.com":
+        for p in src_dir.rglob("*.java"):
+            s = p.read_text(encoding="utf-8")
+            if "music.example.com" in s:
+                p.write_text(s.replace("music.example.com", HOST), encoding="utf-8")
+    sources = [str(p) for p in src_dir.rglob("*.java")]
     sources += [str(p) for p in (OUT / "gen").rglob("*.java")]
     run([Path(JAVA_HOME) / "bin" / "javac.exe", "-source", "8", "-target", "8",
          "-bootclasspath", ANDROID_JAR, "-encoding", "UTF-8",

@@ -383,19 +383,8 @@ $('#autoeqResults').onclick = async (e) => {
   try {
     const profile = await api(`/api/audio-profile/${encodeURIComponent(id)}`);
     if (profile.id !== id) throw new Error('AutoEq 配置不匹配');
-    audioPrefs.profile = profile;
-    saveAudioPrefs();
-    renderAudioFxPrefs();
-    if (audioFx?.hasContext()) {
-      if (!audioFx.applyProfile(profile)) return audioFxStatus('此耳机配置无法应用');
-      if (audioPrefs.r128 && state.queue[state.idx]?.sid) startR128Analysis(state.queue[state.idx]);
-      audioFxStatus(`已应用 ${profile.name}`);
-    } else if (state.idx >= 0 && audio.src) {
-      if (!switchCurrentToAudioFx()) return;
-      audioFxStatus(`已应用 ${profile.name}`);
-    } else {
-      audioFxStatus(`已选择 ${profile.name}`);
-    }
+    await selectAutoEqProfile(profile);
+    if (audioPrefs.r128 && state.queue[state.idx]?.sid) startR128Analysis(state.queue[state.idx]);
   } catch (err) { audioFxStatus(err.message); }
 };
 
@@ -898,6 +887,7 @@ async function prepareNext(i, pair = queuePair(i)) {
     if (n.sid) {
       try {
         await api(`/api/warm/${encodeURIComponent(n.sid)}`, { method: 'POST' });
+        requestNextAudioMetrics(n.sid);
         nextPreparedPair = pair;
         return;
       } catch (e) {
@@ -921,6 +911,7 @@ async function prepareNext(i, pair = queuePair(i)) {
     n.lyric = got.lyric || n.lyric || '';
     renderQueue();
     await api(`/api/warm/${encodeURIComponent(n.sid)}`, { method: 'POST' });
+    requestNextAudioMetrics(n.sid);
     nextPreparedPair = pair;
   } catch (e) {
     // Keep playback uninterrupted; time updates retry with a five-second cooldown.
@@ -1634,11 +1625,15 @@ const hostPlay = (on) => {
   if ('mediaSession' in navigator) { try { navigator.mediaSession.playbackState = on ? 'playing' : 'paused'; } catch (e) { /* ignore */ } }
 };
 const hostMeta = (t) => {
-  try { window.MusicHost && MusicHost.setMeta(t.name || '', t.singers || '', t.cover || '', Number(t.duration) || 0); } catch (e) { /* ignore */ }
+  // 桥是 int 参数：浮点数（210.674）在部分 WebView 上会转换失败，先取整
+  try {
+    window.MusicHost && MusicHost.setMeta(t.name || '', t.singers || '', t.cover || '',
+      Math.round(Number(t.duration) || 0) | 0);
+  } catch (e) { /* ignore */ }
   if ('mediaSession' in navigator && window.MediaMetadata) {
     try {
       navigator.mediaSession.metadata = new MediaMetadata({
-        title: t.name || '', artist: t.singers || '', album: '音乐广场',
+        title: t.name || '', artist: t.singers || '', album: t.album || '',
         artwork: t.cover ? [{ src: t.cover, sizes: '500x500', type: 'image/jpeg' }] : [],
       });
     } catch (e) { /* ignore */ }
@@ -1670,12 +1665,13 @@ const hostProgress = (() => {
     const now = Date.now();
     if (now - last < 900) return;
     last = now;
-    try { window.MusicHost && MusicHost.setProgress(position, duration); } catch (e) { /* browser */ }
+    try { window.MusicHost && MusicHost.setProgress(Math.floor(position) | 0, Math.round(duration) | 0); } catch (e) { /* browser */ }
   };
 })();
 
 audio.onloadedmetadata = () => {
   scheduleNextPreparation(state.idx, true);
+  if (audioPrefs.r128) requestNextAudioMetrics(state.queue[state.idx + 1]?.sid);
   if (rejectShortMatch()) return;      // 短片段：换源去，别再定位
   // 断流换源后回到原来的进度，别从头再放一遍
   const at = window.musicResumePosition(audio.duration, pendingResume);

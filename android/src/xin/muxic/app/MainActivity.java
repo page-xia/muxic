@@ -26,8 +26,8 @@ import android.widget.Toast;
 
 public class MainActivity extends Activity {
 
-    private static final String HOST = "music.example.com";   // 改成你自己的域名
-    private static final String HOME = "https://" + HOST + "/";
+    static final String HOST = "music.example.com";   // 改成你自己的域名
+    static final String HOME = "https://" + HOST + "/";
     private static MainActivity INSTANCE;
     private WebView web;
     private boolean playing = false;
@@ -204,7 +204,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public String version() {
-            return "1.3.0";
+            return "1.4.0";
         }
     }
 
