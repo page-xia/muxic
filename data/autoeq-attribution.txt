@@ -1,0 +1,8 @@
+AutoEq headphone equalizer profile index
+
+Source: https://github.com/jaakkopasanen/AutoEq
+Pinned commit: 7ae0f56d53074872b028649617a22bbb4232feb7
+The index is generated from results/INDEX.md; profile filter files are fetched on demand from that commit.
+License: MIT, see licenses/AUTOEQ-MIT.txt.
+
+Profile contributors and measurement-source names are retained from the upstream index. AutoEq profiles are headphone-specific corrections and are not a guarantee of preference or fit for every listener.

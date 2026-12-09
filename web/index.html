@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d14">
+<title>音乐广场 · musicdl</title>
+<link rel="icon" href="__STATIC_BASE__/favicon.svg?v=__V__" type="image/svg+xml">
+<link rel="stylesheet" href="__STATIC_BASE__/style.css?v=__V__">
+</head>
+<body>
+<div class="bg"><div class="glow g1"></div><div class="glow g2"></div></div>
+
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>
+    <div>
+      <h1>音乐广场</h1>
+      <p>聚合搜索 · 在线试听 · 无损下载</p>
+    </div>
+  </div>
+  <div class="sources" id="sources"></div>
+  <div class="user" id="user" hidden>
+    <span id="who"></span>
+    <button id="logout" class="ghost small">退出</button>
+  </div>
+  <button id="srcbtn" class="icon-btn" title="音源开关">
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/>
+    </svg>
+  </button>
+  <button id="importbtn" class="icon-btn" title="导入歌单">
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 4v9m0 0l3.2-3.2M12 13L8.8 9.8M5 17.5v1.2A1.3 1.3 0 0 0 6.3 20h11.4a1.3 1.3 0 0 0 1.3-1.3v-1.2"/>
+    </svg>
+  </button>
+  <button id="searchpill" class="icon-btn search-open" title="搜索" aria-label="搜索" aria-haspopup="dialog" aria-controls="searchlayer">
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.8" cy="10.8" r="6.2"/><path d="m15.5 15.5 4 4"/></svg>
+  </button>
+</header>
+
+<div id="searchlayer" class="search-layer" aria-hidden="true">
+  <section class="search-panel" role="dialog" aria-modal="true" aria-labelledby="searchheading">
+    <header class="search-layer-head">
+      <div><h2 id="searchheading">搜索</h2><p>搜索歌名、歌手或专辑</p></div>
+      <button id="searchclose" class="icon-btn" aria-label="关闭搜索" title="关闭搜索"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+    </header>
+    <div class="search">
+      <svg class="ico" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.8" cy="10.8" r="6.2"/><path d="m15.5 15.5 4 4"/></svg>
+      <input id="q" type="search" placeholder="搜歌名、歌手、专辑…" autocomplete="off" enterkeyhint="search">
+      <button id="go" class="primary">搜索</button>
+    </div>
+    <section class="search-section" id="search-history-section">
+      <div class="search-section-head"><h3>最近搜索</h3><button id="search-history-clear" class="ghost small">清空</button></div>
+      <div id="search-history" class="search-chips"></div>
+    </section>
+    <section class="search-section">
+      <div class="search-section-head"><h3>从喜欢的歌曲开始</h3></div>
+      <div id="search-picks" class="search-picks"></div>
+    </section>
+  </section>
+</div>
+
+<div class="plwrap" id="plwrap" hidden>
+  <div class="plbar" id="plbar"></div>
+  <button id="plexpand" class="pl-expand" title="全部歌单">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+  </button>
+</div>
+
+<main id="main">
+  <section id="view-home" class="view hidden">
+    <div class="home-hero">
+      <div class="hello" id="greet">晚上好</div>
+      <div class="sub">听点喜欢的歌吧</div>
+    </div>
+    <div class="cards" id="homeCards"></div>
+    <div class="block">
+      <div class="block-head"><h3>我的歌单</h3><button class="ghost small" id="homeAll">全部</button></div>
+      <div class="plgrid" id="homePlaylists"></div>
+    </div>
+    <div class="block">
+      <div class="block-head"><h3>最近播放</h3><button class="ghost small" id="homeClearRecent">清空</button></div>
+      <div class="recent" id="homeRecent"></div>
+    </div>
+  </section>
+  <section id="empty" class="empty">
+    <div class="empty-art"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg></div>
+    <p>输入关键词开始搜索</p>
+    <div class="hints" id="hints"></div>
+  </section>
+  <section id="loading" class="loading hidden"><div class="spinner"></div><p>正在聚合各平台结果…</p></section>
+  <section id="view-playlists" class="view hidden">
+    <div class="home-hero" style="padding-bottom:6px">
+      <div class="hello" style="font-size:19px">我的歌单</div>
+      <div class="sub">共 <span id="plcount">0</span> 个 · 点卡片进入</div>
+    </div>
+    <div class="plgrid" id="plgridAll"></div>
+    <button class="newpl" id="newpl"><span class="newpl-cover"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></span><span>新建歌单</span></button>
+  </section>
+
+  <section id="view-me" class="view hidden">
+    <div class="profile-head">
+      <div class="profile-avatar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="3.4"/><path d="M4.5 20c.7-3.4 3.6-5.4 7.5-5.4s6.8 2 7.5 5.4"/></svg></div>
+      <div class="profile-identity"><h2>我的音乐</h2><p id="mephone"></p></div>
+    </div>
+    <div class="profile-stats" id="mestats"></div>
+    <div class="profile-actions">
+      <button id="meimport" class="me-row"><span class="me-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v10m0 0 3.5-3.5M12 14l-3.5-3.5M5 17v2a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19v-2"/></svg></span><span>导入网易云歌单</span><i aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></i></button>
+      <button id="mecreate" class="me-row"><span class="me-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></span><span>新建歌单</span><i aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></i></button>
+      <button id="melogout" class="me-row danger"><span class="me-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4"/><path d="M14 16l4-4-4-4M18 12H9"/></svg></span><span>退出登录</span><i aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></i></button>
+    </div>
+  </section>
+  <div class="resbar" id="resbar" hidden>
+    <button class="backbtn" id="plback" hidden>
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 6l-6 6 6 6"/></svg>
+    </button>
+    <span id="restitle"></span>
+    <button class="backbtn" id="plrename" title="重命名歌单" hidden>
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M14 5l4 4"/></svg>
+    </button>
+    <div class="resbar-act">
+      <button id="playall" class="primary sm" hidden>播放全部</button>
+      <button id="batbtn" class="ghost small">批量</button>
+    </div>
+  </div>
+  <section id="results" class="results hidden"></section>
+</main>
+
+<div class="scrim" id="qscrim"></div>
+<aside id="queue" class="queue">
+  <div class="queue-head">
+    <span>播放列表 <b id="qcount">0</b></span>
+    <button id="qclose" class="ghost" title="关闭" aria-label="关闭">
+      <svg viewBox="0 0 24 24" width="18" height="18"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" fill="none"/></svg>
+    </button>
+  </div>
+  <ol id="qlist"></ol>
+</aside>
+
+<div id="np" class="np-sheet">
+  <div class="np-bar">
+    <button id="npclose" class="ghost" aria-label="收起">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
+    </button>
+    <span>正在播放</span>
+    <button id="audiofxOpen" class="ghost" aria-label="音效设置" title="音效设置">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h8m4 0h4M4 12h3m4 0h9M4 18h11m4 0h1"/><circle cx="14" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg>
+    </button>
+    <button id="lyricToggle" class="ghost" aria-label="显示歌词" title="显示歌词">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 11h12M4 16h9M4 21h6"/><path d="M17 15v5a2 2 0 1 1-2-2h2m0-3 3-1v5a2 2 0 1 1-2-2h2"/></svg>
+    </button>
+    <button id="npqueue" class="ghost" aria-label="播放列表">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+    </button>
+  </div>
+  <div class="detail-mode" id="detailMode" role="tablist" aria-label="播放详情视图">
+    <button class="on" data-player-view="lyrics" role="tab" aria-selected="true">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 11h12M4 16h9M4 21h6"/><path d="M17 15v5a2 2 0 1 1-2-2h2m0-3 3-1v5a2 2 0 1 1-2-2h2"/></svg>歌词
+    </button>
+    <button data-player-view="cover" role="tab" aria-selected="false">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>封面
+    </button>
+  </div>
+  <div class="lyric-panel" id="lyricPanel">
+    <div class="lyric-status" id="lyricStatus">正在获取歌词…</div>
+    <div class="lyric-scroll" id="lyricScroll"><div class="lyric-lines" id="lyricLines"></div></div>
+  </div>
+  <div class="np-art" id="npArt"><img id="npbig" alt=""><div class="np-art-ph"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg></div></div>
+  <div class="np-titles">
+    <b id="nptitle2">未在播放</b>
+    <span id="npsub2">—</span>
+  </div>
+  <div class="np-seek">
+    <span id="npcur">0:00</span>
+    <div class="track" id="nptrack"><div class="fill" id="npfill"></div><div class="dot" id="npdot"></div></div>
+    <span id="npdur">0:00</span>
+  </div>
+  <div class="np-ctrl">
+    <button id="nploop" class="ghost" aria-label="循环"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path id="nplooppath" d="m17 2 4 4-4 4M3 11V9a4 4 0 0 1 4-4h14m-14 17-4-4 4-4m14-1v2a4 4 0 0 1-4 4H3"/></svg></button>
+    <button id="npprev" class="ghost" aria-label="上一首"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 5v14M19 5l-9 7 9 7z"/></svg></button>
+    <button id="npplay" class="play big" aria-label="播放/暂停"><svg viewBox="0 0 24 24" width="30" height="30"><path id="npplaypath" fill="currentColor" d="M8 5v14l11-7z"/></svg></button>
+    <button id="npnext" class="ghost" aria-label="下一首"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M18 5v14M5 5l9 7-9 7z"/></svg></button>
+    <button id="npfav" class="ghost" aria-label="喜欢"><svg viewBox="0 0 24 24" width="22" height="22"><path id="npfavpath" d="M12 21s-7.2-4.4-9.5-8.1C.6 10.2 1.9 6.4 5.4 6.4c1.9 0 3.2 1.1 4 2.2.8-1.1 2.1-2.2 4-2.2 3.5 0 4.8 3.8 2.9 6.5C19.2 16.6 12 21 12 21z" stroke="currentColor" stroke-width="1.6" fill="none"/></svg></button>
+  </div>
+</div>
+
+<footer class="player" id="player">
+  <div class="np">
+    <img id="npcover" alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%231f2740'/%3E%3Cstop offset='1' stop-color='%23372b49'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' fill='url(%23g)'/%3E%3Cpath fill='%23f5c84c' opacity='.5' d='M27 44a5 5 0 1 1-2-4V22l16-4v6l-12 3v13a5 5 0 0 1-2 4z'/%3E%3C/svg%3E">
+    <div class="np-meta">
+      <div class="np-title" id="nptitle">未在播放</div>
+      <div class="np-sub" id="npsub">—</div>
+    </div>
+  </div>
+  <div class="ctrl">
+    <div class="btns">
+      <button id="prev" title="上一首" class="ghost"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 5v14M19 5l-9 7 9 7z"/></svg></button>
+      <button id="play" title="播放/暂停" class="play" aria-label="播放/暂停"><svg class="play-ring" viewBox="0 0 48 48" aria-hidden="true"><circle class="ring-base" cx="24" cy="24" r="22"/><circle id="playring" class="ring-progress" cx="24" cy="24" r="22" pathLength="100" stroke-dasharray="100" stroke-dashoffset="100"/></svg><svg class="play-icon" viewBox="0 0 24 24" width="24" height="24"><path id="playpath" fill="currentColor" d="M8 5v14l11-7z"/></svg></button>
+      <button id="next" title="下一首" class="ghost"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M18 5v14M5 5l9 7-9 7z"/></svg></button>
+      <button id="qtoggle" title="播放列表" class="ghost"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg></button>
+    </div>
+    <div class="bar">
+      <span id="cur">0:00</span>
+      <div class="track" id="track"><div class="fill" id="fill"></div><div class="dot" id="dot"></div></div>
+      <span id="dur">0:00</span>
+    </div>
+  </div>
+  <div class="side">
+    <button id="loop" title="列表循环" class="ghost"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m17 2 4 4-4 4M3 11V9a4 4 0 0 1 4-4h14m-14 17-4-4 4-4m14-1v2a4 4 0 0 1-4 4H3"/></svg></button>
+    <a id="dltrack" class="ghost" title="下载当前歌曲" download><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 17v2a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-2"/></svg></a>
+    <button id="volbtn" class="ghost" title="静音"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M17 9a5 5 0 0 1 0 6m2-9a9 9 0 0 1 0 12"/></svg></button>
+    <input id="vol" type="range" min="0" max="100" value="85">
+  </div>
+</footer>
+
+<div id="login" class="login">
+  <form class="login-card" id="loginform">
+    <div class="login-logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg></div>
+    <h2>音乐广场</h2>
+    <p id="loginsub">登录后使用账号里的歌单</p>
+    <input id="phone" inputmode="numeric" autocomplete="username" placeholder="手机号">
+    <input id="password" type="password" autocomplete="current-password" placeholder="密码">
+    <input id="password2" type="password" autocomplete="new-password" placeholder="再输一次密码" hidden>
+    <button class="primary" type="submit" id="loginbtn">登录</button>
+    <div class="login-err" id="loginerr"></div>
+    <div class="login-switch"><span id="switchnote">还没有账号？</span><button type="button" id="switchmode">注册一个</button></div>
+  </form>
+</div>
+
+<nav class="tabbar" id="tabbar">
+  <button data-tab="home" class="on">
+    <svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.5 12 4l8 6.5V19a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 19z"/><path d="M9.5 20.5v-6h5v6"/></svg>
+    <span>首页</span>
+  </button>
+  <button data-tab="search">
+    <svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="6.4"/><path d="M15.8 15.8 20 20"/></svg>
+    <span>搜索</span>
+  </button>
+  <button data-tab="pl">
+    <svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h11M4 12h11M4 17h7"/><path d="M17.5 12.5v6.2"/><circle cx="15.6" cy="19.2" r="1.9"/><path d="M17.5 12.5l3-1"/></svg>
+    <span>歌单</span>
+  </button>
+  <button data-tab="me">
+    <svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8.5" r="3.8"/><path d="M4.5 20c.6-3.6 3.9-5.6 7.5-5.6s6.9 2 7.5 5.6"/></svg>
+    <span>我的</span>
+  </button>
+</nav>
+
+<div class="batchbar" id="batchbar" hidden>
+  <span id="batchcnt">已选 0 首</span>
+  <div class="batch-act">
+    <button id="batchall" class="ghost small">全选</button>
+    <button id="batchadd" class="primary sm">加入歌单</button>
+    <button id="batchdel" class="ghost small">移除</button>
+    <button id="batchcancel" class="ghost small">取消</button>
+  </div>
+</div>
+
+<div id="plbox" class="modal">
+  <div class="modal-card">
+    <div class="modal-head"><b>我的歌单</b><button id="plclose" class="ghost" title="关闭">
+      <svg viewBox="0 0 24 24" width="18" height="18"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" fill="none"/></svg>
+    </button></div>
+    <div class="pl-list" id="pllist"></div>
+    <div class="pl-new">
+      <input id="plname" placeholder="新建歌单，例如「通勤」" maxlength="40" autocomplete="off">
+      <button id="plcreate" class="primary sm">创建</button>
+    </div>
+  </div>
+</div>
+
+<div id="renbox" class="modal">
+  <div class="modal-card">
+    <div class="modal-head"><b>重命名歌单</b><button id="renclose" class="ghost" title="关闭">
+      <svg viewBox="0 0 24 24" width="18" height="18"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" fill="none"/></svg>
+    </button></div>
+    <div class="pl-new">
+      <input id="renname" placeholder="歌单名称" maxlength="40" autocomplete="off">
+      <button id="rengo" class="primary sm">保存</button>
+    </div>
+    <div class="modal-msg" id="renmsg"></div>
+  </div>
+</div>
+
+<div id="importbox" class="modal">
+  <div class="modal-card">
+    <div class="modal-head"><b>导入歌单</b><button id="importclose" class="ghost" title="关闭">
+      <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" fill="none"/></svg>
+    </button></div>
+    <p>粘贴网易云歌单链接，会导入成一个新歌单（自动去重，不动「我的喜欢」）</p>
+    <input id="importurl" placeholder="https://music.163.com/playlist?id=5304877342" autocomplete="off" spellcheck="false">
+    <div class="modal-actions"><button id="importgo" class="primary">导入</button></div>
+    <div id="importmsg" class="modal-msg"></div>
+  </div>
+</div>
+
+<div id="audiofxModal" class="modal" aria-hidden="true">
+  <section class="modal-card audiofx-card" role="dialog" aria-modal="true" aria-labelledby="audiofxTitle">
+    <div class="modal-head">
+      <b id="audiofxTitle">音效</b>
+      <button id="audiofxClose" class="ghost" title="关闭" aria-label="关闭">
+        <svg viewBox="0 0 24 24" width="18" height="18"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" fill="none"/></svg>
+      </button>
+    </div>
+    <label class="audiofx-toggle" for="r128Enabled">
+      <span><b>R128 音量平衡</b><small>-14 LUFS · true peak -1 dBTP</small></span>
+      <input id="r128Enabled" type="checkbox">
+    </label>
+    <section class="audiofx-section">
+      <label for="autoeqSearch">AutoEq 耳机校正</label>
+      <div class="audiofx-search"><input id="autoeqSearch" type="search" placeholder="搜索耳机型号" autocomplete="off"><button id="autoeqClear" class="ghost small" type="button">关闭</button></div>
+      <div id="autoeqSelected" class="audiofx-selected" hidden></div>
+      <div id="autoeqResults" class="audiofx-results" role="listbox" aria-label="AutoEq 型号"></div>
+    </section>
+    <div id="audiofxStatus" class="audiofx-status" role="status" aria-live="polite"></div>
+  </section>
+</div>
+
+<div id="menu" class="menu" hidden></div>
+<audio id="audio" preload="none"></audio>
+<div id="toast" class="toast"></div>
+<script src="__STATIC_BASE__/player-timing.js?v=__V__"></script>
+<script src="__STATIC_BASE__/player-audio.js?v=__V__"></script>
+<script src="__STATIC_BASE__/app.js?v=__V__"></script>
+</body>
+</html>

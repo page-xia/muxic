@@ -1,0 +1,9 @@
+.venv
+.cache
+.tmp
+.git
+__pycache__
+*.pyc
+musicdl_outputs
+deploy
+.env*

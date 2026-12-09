@@ -1,0 +1,32 @@
+services:
+  music-web:
+    build: .
+    image: music-web:local
+    container_name: music-web
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      MUSIC_SOURCES: kuwo,qq,migu,bodian
+      SEARCH_SIZE: "10"
+      SEARCH_TIMEOUT: "25"
+      CACHE_DIR: /data/cache
+      CACHE_MAX_GB: "60"
+      # OSS + CDN：部署脚本会写入 .env，compose 自动读取
+      OSS_ENABLED: "${OSS_ENABLED:-0}"
+      OSS_ENDPOINT: "${OSS_ENDPOINT:-oss-cn-shanghai-internal.aliyuncs.com}"
+      OSS_BUCKET: "${OSS_BUCKET:-}"
+      OSS_KEY_ID: "${OSS_KEY_ID:-}"
+      OSS_KEY_SECRET: "${OSS_KEY_SECRET:-}"
+      CDN_BASE: "${CDN_BASE:-}"
+      CDN_STATIC_BASE: "${CDN_STATIC_BASE:-}"
+      DB_PATH: /data/db/app.db
+      SEED_PHONE: "${SEED_PHONE:-}"
+      SEED_PASS: "${SEED_PASS:-}"
+    volumes:
+      - /data/music-web/cache:/data/cache
+      - /data/music-web/db:/data/db
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"

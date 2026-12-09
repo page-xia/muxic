@@ -1,0 +1,30 @@
+__pycache__/
+*.py[cod]
+
+# 虚拟环境 / 运行时缓存
+.venv/
+.cache/
+.tmp/
+musicdl_outputs/
+*.part
+*.log
+
+# 个人数据（歌单种子、推荐）与凭据
+data/playlists.json
+data/recommend.json
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+*.pem
+
+# 截图与构建产物
+/*.png
+android/build/
+*.apk
+
+# 编辑器
+.DS_Store
+.idea/
+.vscode/
