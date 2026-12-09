@@ -1883,6 +1883,8 @@ $('#importbtn').onclick = openImport;
 $('#importclose').onclick = closeImport;
 $('#importbox').onclick = (e) => { if (e.target.id === 'importbox') closeImport(); };
 
+const IMPORT_CHANNEL = { netease: '网易云 · ', kuwo: '酷我 · ', qq: 'QQ 音乐 · ', kugou: '酷狗 · ', text: '文本 · ' };
+
 async function pollImport(job) {
   const msg = $('#importmsg');
   for (let i = 0; i < 200; i++) {
@@ -1891,7 +1893,7 @@ async function pollImport(job) {
     try { d = await api('/api/import/' + job); } catch (e) { msg.className = 'modal-msg err'; msg.textContent = e.message; return null; }
     if (d.status === 'running') {
       msg.className = 'modal-msg';
-      msg.textContent = `正在导入「${d.name || '…'}」 ${d.added}/${d.total || '?'}`;
+      msg.textContent = `${IMPORT_CHANNEL[d.channel] || ''}正在导入「${d.name || '…'}」 ${d.added}/${d.total || '?'}`;
       continue;
     }
     if (d.status === 'error') { msg.className = 'modal-msg err'; msg.textContent = '导入失败：' + (d.error || '未知错误'); return null; }
@@ -1906,7 +1908,7 @@ async function pollImport(job) {
 $('#importgo').onclick = async () => {
   const url = $('#importurl').value.trim();
   const msg = $('#importmsg');
-  if (!url) { msg.className = 'modal-msg err'; msg.textContent = '先粘贴歌单链接'; return; }
+  if (!url) { msg.className = 'modal-msg err'; msg.textContent = '先粘贴歌单链接或歌曲列表'; return; }
   $('#importgo').disabled = true;
   msg.className = 'modal-msg';
   msg.textContent = '开始导入…';
@@ -1931,7 +1933,9 @@ $('#importgo').onclick = async () => {
     msg.textContent = e.message;
   }
 };
-$('#importurl').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#importgo').click(); });
+$('#importurl').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) $('#importgo').click();   // 多行输入：Enter 换行，Ctrl+Enter 提交
+});
 
 $('#go').onclick = doSearch;
 $('#q').addEventListener('keydown', (e) => {

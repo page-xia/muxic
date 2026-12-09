@@ -301,8 +301,10 @@
     <div class="modal-head"><b>导入歌单</b><button id="importclose" class="ghost" title="关闭">
       <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" fill="none"/></svg>
     </button></div>
-    <p>粘贴网易云歌单链接，会导入成一个新歌单（自动去重，不动「我的喜欢」）</p>
-    <input id="importurl" placeholder="https://music.163.com/playlist?id=5304877342" autocomplete="off" spellcheck="false">
+    <p>粘贴歌单链接（网易云 / 酷我 / QQ 音乐 / 酷狗），或者直接贴「歌名 - 歌手」列表，
+      每行一首，也吃 CSV 和 M3U。会建成新歌单，自动去重，不动「我的喜欢」。</p>
+    <textarea id="importurl" rows="5" autocomplete="off" spellcheck="false"
+      placeholder="https://y.qq.com/n/ryqq/playlist/7577745244&#10;或者：&#10;晴天 - 周杰伦&#10;稻香 - 周杰伦"></textarea>
     <div class="modal-actions"><button id="importgo" class="primary">导入</button></div>
     <div id="importmsg" class="modal-msg"></div>
   </div>

@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException, Request, Depends
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
-from . import audio_analysis, autoeq, cache, config, db, music
+from . import audio_analysis, autoeq, cache, config, db, importer, music
 
 APP_DIR = Path(__file__).resolve().parent
 WEB_DIR = APP_DIR.parent / "web"
@@ -136,73 +136,54 @@ def _unique_name(uid: int, name: str) -> str:
     return f"{name} {i}"
 
 
-def _netease_import(job: str, uid: int, pid: str):
-    import urllib.parse
-    import urllib.request
-
+def _run_import(job: str, uid: int, value: str):
+    """后台线程：解析歌单 -> 建歌单 -> 分批入库（只存元数据，播放时再解析音源）。"""
     j = _import_jobs[job]
-
-    def get(u):
-        req = urllib.request.Request(u, headers={"User-Agent": config.UA, "Referer": "https://music.163.com/"})
-        with urllib.request.urlopen(req, timeout=25) as r:
-            return json.loads(r.read().decode("utf-8"))
-
     try:
-        pl = (get(f"https://music.163.com/api/v6/playlist/detail?id={pid}&n=1000") or {}).get("playlist") or {}
-        j["name"] = pl.get("name") or ""
-        ids = [t["id"] for t in pl.get("trackIds") or []]
-        j["total"] = len(ids)
-        if not ids:
-            j["status"] = "done"
-            j["error"] = "这个歌单是空的或不可见"
-            return
-        base = (j["name"] or "").strip() or _default_name(uid)
+        pl = importer.open_playlist(value)
+        j["channel"] = pl.channel
+        j["total"] = pl.total
+        base = (pl.name or "").strip() or _default_name(uid)
         j["name"] = _unique_name(uid, base)
         dest = db.create_playlist(uid, j["name"])
         j["playlist"] = dest
-        for i in range(0, len(ids), 100):
-            chunk = ids[i:i + 100]
-            q = urllib.parse.quote(json.dumps(chunk, separators=(",", ":")))
-            dd = get(f"https://music.163.com/api/song/detail?ids={q}")
-            batch = []
-            for x in dd.get("songs") or []:
-                batch.append({
-                    "name": x.get("name", ""),
-                    "singers": " / ".join(a.get("name", "") for a in x.get("artists") or []),
-                    "album": (x.get("album") or {}).get("name", ""),
-                    "cover": (x.get("album") or {}).get("picUrl", ""),
-                    "duration": int((x.get("duration") or 0) / 1000),
-                })
+        for batch in pl.batches():
             if batch:
                 j["added"] += db.add_songs(dest, batch)
         if j["added"] <= 0:
             db.delete_playlist(uid, dest)
             j["playlist"] = 0
+            j["error"] = "一首都没导进去（同名歌曲可能已经存在）"
         j["status"] = "done"
-        print(f"[import] {pid} {j['name']} -> playlist {j['playlist']}: {j['added']}/{j['total']}", flush=True)
+        print(f"[import] {pl.channel} {j['name']} -> playlist {j['playlist']}: "
+              f"{j['added']}/{j['total']}", flush=True)
+    except importer.PlaylistError as err:
+        j["status"] = "error"
+        j["error"] = str(err)
+        print(f"[import] failed: {err}", flush=True)
     except Exception as err:
         j["status"] = "error"
         j["error"] = f"{type(err).__name__}: {err}"
-        print(f"[import] {pid} failed: {err}", flush=True)
+        print(f"[import] failed: {err}", flush=True)
 
 
 @app.post("/api/import")
 async def api_import(request: Request, uid: int = Depends(require_uid)):
     body = await request.json()
-    url = str(body.get("url", "")).strip()
-    m = re.search(r"[?&#]id=(\d+)", url)
-    if not m:
-        raise HTTPException(400, "链接里找不到歌单 id，形如 .../playlist?id=123456")
-    if "music.163" not in url and "163cn.tv" not in url and "y.music.163" not in url:
-        raise HTTPException(400, "目前只支持网易云歌单链接")
+    value = str(body.get("url") or body.get("text") or "").strip()
+    if not value:
+        raise HTTPException(400, "粘贴歌单链接或歌曲列表")
+    if not importer.channel_of(value):
+        raise HTTPException(400, "认不出这个链接：支持网易云 / 酷我 / QQ 音乐 / 酷狗")
     now = time.time()
     hist = [t for t in _import_quota.get(uid, []) if now - t < 600]
     if len(hist) >= 5:
         raise HTTPException(429, "导入太频繁，过一会儿再试")
     _import_quota[uid] = hist + [now]
     job = secrets.token_hex(6)
-    _import_jobs[job] = {"status": "running", "added": 0, "total": 0, "name": "", "error": "", "playlist": 0}
-    threading.Thread(target=_netease_import, args=(job, uid, m.group(1)), daemon=True).start()
+    _import_jobs[job] = {"status": "running", "added": 0, "total": 0, "name": "",
+                         "error": "", "playlist": 0, "channel": ""}
+    threading.Thread(target=_run_import, args=(job, uid, value), daemon=True).start()
     return {"job": job}
 
 
@@ -728,7 +709,7 @@ async def api_warm(sid: str, uid: int = Depends(require_uid)):
 
 def _static_version() -> str:
     h = hashlib.md5()
-    for name in ("app.js", "player-timing.js", "style.css"):
+    for name in ("app.js", "player-timing.js", "player-audio.js", "style.css"):
         f = WEB_DIR / "static" / name
         if f.exists():
             h.update(f.read_bytes())
