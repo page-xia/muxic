@@ -37,7 +37,20 @@
   <button id="searchpill" class="icon-btn search-open" title="搜索" aria-label="搜索" aria-haspopup="dialog" aria-controls="searchlayer">
     <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.8" cy="10.8" r="6.2"/><path d="m15.5 15.5 4 4"/></svg>
   </button>
+  <a id="apkbtn" class="icon-btn" href="/static/download/shiyin-1.8.0.apk" download="拾音-1.8.0.apk"
+     title="下载安卓版" aria-label="下载安卓版" style="order:6" hidden>
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8"
+         stroke-linecap="round" stroke-linejoin="round">
+      <rect x="6.6" y="2.8" width="10.8" height="18.4" rx="2.6"/>
+      <path d="M12 8.6v5.2m0 0 2.1-2.1M12 13.8l-2.1-2.1"/>
+    </svg>
+  </a>
 </header>
+
+<script>
+  /* 只在浏览器里显示下载入口：App 内由 WebView 注入 MusicHost，不需要再下一个自己 */
+  if (!window.MusicHost) document.getElementById('apkbtn').hidden = false;
+</script>
 
 <div id="searchlayer" class="search-layer" aria-hidden="true">
   <section class="search-panel" role="dialog" aria-modal="true" aria-labelledby="searchheading">

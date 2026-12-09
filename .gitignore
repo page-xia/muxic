@@ -23,6 +23,7 @@ data/recommend.json
 /*.png
 android/build/
 *.apk
+web/static/download/
 
 # 编辑器
 .DS_Store
