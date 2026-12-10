@@ -18,7 +18,7 @@ let profileSearchTimer = 0;
 let profileSearchToken = 0;
 function audioStreamUrl(sid, cacheBust = false) {
   const query = [];
-  if (audioFx?.hasContext()) query.push('audiofx=1');
+  if ((audioFx && audioFx.hasContext())) query.push('audiofx=1');
   if (cacheBust) query.push('r=' + Date.now());
   return `/api/stream/${encodeURIComponent(sid)}${query.length ? '?' + query.join('&') : ''}`;
 }
@@ -356,7 +356,7 @@ function renderAutoEqResults(items) {
     return;
   }
   box.innerHTML = items.map((item) =>
-    `<button class="audiofx-result" type="button" role="option" data-profile-id="${item.id}" aria-selected="${audioPrefs.profile?.id === item.id}"><span>${esc(item.name)}</span><small>${esc(item.source)}</small></button>`
+    `<button class="audiofx-result" type="button" role="option" data-profile-id="${item.id}" aria-selected="${(audioPrefs.profile || {}).id === item.id}"><span>${esc(item.name)}</span><small>${esc(item.source)}</small></button>`
   ).join('');
 }
 
@@ -384,7 +384,7 @@ $('#autoeqResults').onclick = async (e) => {
     const profile = await api(`/api/audio-profile/${encodeURIComponent(id)}`);
     if (profile.id !== id) throw new Error('AutoEq 配置不匹配');
     await selectAutoEqProfile(profile);
-    if (audioPrefs.r128 && state.queue[state.idx]?.sid) startR128Analysis(state.queue[state.idx]);
+    if (audioPrefs.r128 && (state.queue[state.idx] || {}).sid) startR128Analysis(state.queue[state.idx]);
   } catch (err) { audioFxStatus(err.message); }
 };
 
@@ -418,7 +418,7 @@ async function selectAutoEqProfile(profile) {
   audioPrefs.profile = profile;
   saveAudioPrefs();
   renderAudioFxPrefs();
-  if (audioFx?.hasContext()) {
+  if ((audioFx && audioFx.hasContext())) {
     if (!audioFx.applyProfile(profile)) return audioFxStatus('此耳机配置无法应用');
     audioFxStatus(`已应用 ${profile.name}`);
   } else if (state.idx >= 0 && audio.src) {
@@ -433,7 +433,7 @@ $('#autoeqClear').onclick = () => {
   audioPrefs.profile = null;
   saveAudioPrefs();
   renderAudioFxPrefs();
-  if (audioFx?.hasContext()) audioFx.applyProfile(null);
+  if ((audioFx && audioFx.hasContext())) audioFx.applyProfile(null);
   audioFxStatus('耳机校正已关闭');
 };
 
@@ -445,8 +445,8 @@ function requestNextAudioMetrics(sid) {
 function startR128Analysis(track) {
   clearTimeout(r128Timer);
   const token = ++r128RequestToken;
-  if (!audioPrefs.r128 || !track?.sid || !audioFx?.hasContext()) {
-    audioFx?.applyNormalization(null);
+  if (!audioPrefs.r128 || !(track && track.sid) || !(audioFx && audioFx.hasContext())) {
+    (audioFx && audioFx.applyNormalization(null));
     return;
   }
   audioFx.applyNormalization(null);
@@ -477,17 +477,17 @@ $('#r128Enabled').onchange = () => {
   if (!audioPrefs.r128) {
     clearTimeout(r128Timer);
     r128RequestToken++;
-    audioFx?.applyNormalization(null);
+    (audioFx && audioFx.applyNormalization(null));
     audioFxStatus('R128 音量平衡已关闭');
     return;
   }
   if (state.idx >= 0 && audio.src) {
-    if (!audioFx?.hasContext() && !switchCurrentToAudioFx()) return;
+    if (!(audioFx && audioFx.hasContext()) && !switchCurrentToAudioFx()) return;
     startR128Analysis(state.queue[state.idx]);
   } else {
     audioFxStatus('播放时会自动测量并均衡音量');
   }
-  requestNextAudioMetrics(state.queue[state.idx + 1]?.sid);
+  requestNextAudioMetrics((state.queue[state.idx + 1] || {}).sid);
 };
 
 /* ---------------- 搜索 ---------------- */
@@ -942,7 +942,7 @@ function scheduleNextPreparation(i, useMediaTime = false) {
 }
 
 function maybePrepareNext(i) {
-  const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : Number(state.queue[i]?.duration);
+  const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : Number((state.queue[i] || {}).duration);
   if (!duration) return;
   if (duration - (audio.currentTime || 0) <= NEXT_PREPARE_SECONDS) prepareNext(i);
 }
@@ -952,7 +952,7 @@ function startTrack(i, shouldPlay = true) {
   state.idx = i;
   clearTimeout(r128Timer);
   r128RequestToken++;
-  const wantsAudioGraph = audioProcessingEnabled() || !!audioFx?.hasContext();
+  const wantsAudioGraph = audioProcessingEnabled() || !!(audioFx && audioFx.hasContext());
   let usingAudioGraph = false;
   if (wantsAudioGraph && audioFx) {
     usingAudioGraph = audioFx.ensure();
@@ -986,7 +986,7 @@ function startTrack(i, shouldPlay = true) {
   renderQueue();
   try { savePlayer(true, pendingResume > 0 ? pendingResume : 0, Number(t.duration) || 0); } catch (e) { /* ignore */ }
   if (audioPrefs.r128 && usingAudioGraph) startR128Analysis(t);
-  else audioFx?.applyNormalization(null);
+  else (audioFx && audioFx.applyNormalization(null));
   markRecent(t);
 }
 
@@ -1086,7 +1086,7 @@ function renderHome() {
   const likes = state.playlists.find((p) => p.id === state.likesId);
   const picks = dailyList();
   $('#homeCards').innerHTML = `
-    <button class="hcard daily" data-card="daily"><span class="hcard-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg></span><span class="hcard-copy"><b>每日推荐</b><span class="hcard-meta">${picks.length} 首 · 为你挑选</span></span><span class="hcard-preview">${picks.slice(0,3).map((x) => x.cover ? `<img src="${esc(x.cover)}" alt="" loading="lazy">` : '<span class="preview-fallback"></span>').join('')}<span>${esc(picks[0]?.name || '开始听歌')}</span></span></button>
+    <button class="hcard daily" data-card="daily"><span class="hcard-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg></span><span class="hcard-copy"><b>每日推荐</b><span class="hcard-meta">${picks.length} 首 · 为你挑选</span></span><span class="hcard-preview">${picks.slice(0,3).map((x) => x.cover ? `<img src="${esc(x.cover)}" alt="" loading="lazy">` : '<span class="preview-fallback"></span>').join('')}<span>${esc((picks[0] && picks[0].name) || '开始听歌')}</span></span></button>
     <button class="hcard likes" data-card="likes"><span class="hcard-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.8 8.8c0 5.1-8.8 10.2-8.8 10.2S3.2 13.9 3.2 8.8A4.3 4.3 0 0 1 12 7.4a4.3 4.3 0 0 1 8.8 1.4z"/></svg></span><b>我的喜欢</b><span class="hcard-meta">${likes ? likes.count : 0} 首</span></button>
     <button class="hcard shuffle" data-card="shuffle"><span class="hcard-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m17 3 4 4-4 4M3 7h2.5a6 6 0 0 1 4.2 1.7l4.6 4.6a6 6 0 0 0 4.2 1.7H21"/><path d="m17 13 4 4-4 4M3 17h2.5a6 6 0 0 0 4.2-1.7l1-1"/></svg></span><b>心动模式</b><span class="hcard-meta">随机播放</span></button>`;
 
@@ -1671,7 +1671,7 @@ const hostProgress = (() => {
 
 audio.onloadedmetadata = () => {
   scheduleNextPreparation(state.idx, true);
-  if (audioPrefs.r128) requestNextAudioMetrics(state.queue[state.idx + 1]?.sid);
+  if (audioPrefs.r128) requestNextAudioMetrics((state.queue[state.idx + 1] || {}).sid);
   if (rejectShortMatch()) return;      // 短片段：换源去，别再定位
   // 断流换源后回到原来的进度，别从头再放一遍
   const at = window.musicResumePosition(audio.duration, pendingResume);

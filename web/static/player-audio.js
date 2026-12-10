@@ -126,4 +126,4 @@
   }
 
   root.musicAudioFx = { linearGain, normalizationGainDb, createAudioGraph };
-})(globalThis);
+})(typeof globalThis !== 'undefined' ? globalThis : window);

@@ -47,4 +47,4 @@
     if (!Number.isFinite(e) || e < 60) return false;
     return a < e * 0.6 && e - a >= 20;
   };
-})(globalThis);
+})(typeof globalThis !== 'undefined' ? globalThis : window);

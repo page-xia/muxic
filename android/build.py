@@ -72,7 +72,7 @@ def main():
          "--manifest", ROOT / "AndroidManifest.xml",
          "-R", OUT / "res.zip",
          "--java", OUT / "gen",
-         "--min-sdk-version", "26",
+         "--min-sdk-version", "24",
          "--target-sdk-version", "34",
          "--auto-add-overlay"])
 
@@ -114,7 +114,7 @@ def main():
     final = OUT / APK_NAME
     run([BT / "apksigner.bat", "sign",
          "--ks", KS, "--ks-pass", f"pass:{KS_PASS}", "--key-pass", f"pass:{KS_PASS}",
-         "--ks-key-alias", KS_ALIAS, "--min-sdk-version", "26",
+         "--ks-key-alias", KS_ALIAS, "--min-sdk-version", "24",
          "--out", final, OUT / "aligned.apk"])
     run([BT / "apksigner.bat", "verify", "--print-certs", "-v", final])
 
