@@ -421,3 +421,19 @@ button:focus, a:focus, input:focus, textarea:focus, select:focus {
     outline-offset: 3px;
   }
 }
+
+/* 补充：同样依赖 grid 居中的图标按钮 */
+.backbtn, .pl-expand, .pl-ren { position: relative; }
+.backbtn > svg, .pl-expand > svg, .pl-ren > svg {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+}
+/* 大播放按钮里的 svg 没有 class，单独兜（跳过进度环） */
+.play > svg:not(.play-ring) {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+}
+
+/* 最近播放：<button> 上的 grid 在老内核会退化成竖排（名字/图标换行），改用 flex */
+.rrow { display: flex; align-items: center; gap: 12px; }
+.rrow > .c { flex: none; }
+.rrow > span:nth-child(2) { flex: 1 1 auto; min-width: 0; }
+.rrow > svg { flex: none; }
