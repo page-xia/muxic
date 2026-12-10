@@ -1560,10 +1560,6 @@ function closeNp() { $('#np').classList.remove('open'); }
 
 $('#npclose').onclick = closeNp;
 $('#lyricToggle').onclick = () => applyPlayerView(state.playerView === 'lyrics' ? 'cover' : 'lyrics');
-$('#detailMode').onclick = (e) => {
-  const b = e.target.closest('[data-player-view]');
-  if (b) applyPlayerView(b.dataset.playerView);
-};
 $('#npqueue').onclick = () => { closeNp(); setQueue(true); };
 $('#npprev').onclick = () => $('#prev').click();
 $('#npnext').onclick = () => $('#next').click();
