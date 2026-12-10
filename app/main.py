@@ -301,7 +301,7 @@ async def api_audio_profile(profile_id: str, uid: int = Depends(require_uid)):
         return await autoeq.fetch_profile(profile_id, AUTOEQ_PROFILES, config.CACHE_DIR)
     except (KeyError, FileNotFoundError):
         raise HTTPException(404, "该型号没有可用的 Parametric EQ 配置")
-    except (httpx.HTTPError, ValueError) as err:
+    except (httpx.HTTPError, RuntimeError, ValueError) as err:
         print(f"[autoeq] profile fetch failed: {type(err).__name__}", flush=True)
         raise HTTPException(502, "AutoEq 配置暂时无法获取")
 
@@ -465,7 +465,7 @@ async def _serve(sid: str, request: Request, attachment: bool, audiofx: bool = F
     if local.exists() and local.stat().st_size > 0:
         cache.touch(local)
         if config.CDN_BASE and not attachment:
-            return RedirectResponse(cache.cdn_url(sid, ext, audiofx=audiofx), status_code=302)
+            return RedirectResponse(cache.cdn_url(sid, ext), status_code=302)
         return _file_response(local, request, rec, attachment)
 
     rng = request.headers.get("range", "")
@@ -709,7 +709,7 @@ async def api_warm(sid: str, uid: int = Depends(require_uid)):
 
 def _static_version() -> str:
     h = hashlib.md5()
-    for name in ("app.js", "player-timing.js", "player-audio.js", "style.css"):
+    for name in ("app.js", "player-timing.js", "player-audio.js", "compat.js", "style.css"):
         f = WEB_DIR / "static" / name
         if f.exists():
             h.update(f.read_bytes())
