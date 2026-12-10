@@ -371,15 +371,21 @@ body.search-open{overflow:hidden}
   .pcard .cov { height: 150px; }
   .np-art { height: 240px; }
 }
-@supports not (gap: 1px) {
-  .top > * + * { margin-left: 8px; }
-  .modal-actions > * + * { margin-left: 8px; }
-  .sources > * + * { margin-left: 6px; }
-  .pl-list > * + * { margin-top: 3px; }
-  .npbtns > * + * { margin-left: 14px; }
-  .tabbar button > * + * { margin-top: 6px; }
-  .player > * + * { margin-left: 24px; }
-  .playlist-row > * + * { margin-left: 4px; }
+/* ===== 老浏览器（Chromium 74-83，没有 flex gap）用 margin 顶替 ===== */
+.top > * + * { margin-left: 8px; }
+.sources > * + * { margin-left: 6px; }
+.modal-actions > * + * { margin-left: 8px; }
+.pl-list > * + * { margin-top: 3px; }
+.npbtns > * + * { margin-left: 14px; }
+.tabbar > * + * { margin-top: 8px; }
+.tabbar button > * + * { margin-top: 6px; }
+.hints > * + * { margin-left: 8px; }
+
+/* 支持 aspect-ratio 的浏览器（Chromium 88+）一定有 flex gap，把上面的 margin 撤掉 */
+@supports (aspect-ratio: 1 / 1) {
+  .top > * + *, .sources > * + *, .modal-actions > * + *,
+  .npbtns > * + *, .hints > * + * { margin-left: 0; }
+  .pl-list > * + *, .tabbar > * + *, .tabbar button > * + * { margin-top: 0; }
 }
 
 /* ===== 老 WebKit：去掉原生按钮外观，否则 border-radius 不生效 ===== */
@@ -389,3 +395,29 @@ input[type="tel"], input[type="number"], input[type="email"], input[type="url"],
   appearance: none;
 }
 button { background: none; border: 0; padding: 0; color: inherit; font: inherit; }
+
+/* ===== 老 Chromium：button 上的 grid/place-items 居中会失效（图标贴左），
+   改成绝对定位居中，逻辑上绕开按钮内部匿名盒的布局差异 ===== */
+.icon-btn, .play, .ghost, .acts button, .acts a, .me-row i, .newpl span {
+  position: relative;
+}
+.icon-btn > svg, .play > .play-icon, .ghost > svg,
+.acts button > svg, .acts a > svg,
+.me-row i > svg, .newpl span > svg {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+}
+
+/* ===== 去掉系统焦点框（触摸时是一圈难看的矩形），键盘导航仍然给强调色描边 ===== */
+button:focus, a:focus, input:focus, textarea:focus, select:focus {
+  outline: none;
+}
+@supports selector(:focus-visible) {
+  button:focus-visible, a:focus-visible, input:focus-visible,
+  textarea:focus-visible, select:focus-visible {
+    outline: 2px solid var(--accent-2);
+    outline-offset: 3px;
+  }
+}
