@@ -24,6 +24,20 @@
   window.__compatOk = need.length === 0;
   window.__compatMissing = need;
 
+  // ?diag=1：在车机/老设备上不方便看控制台，把内核信息直接画出来，截图就能排查
+  if (/[?&]diag\b/.test(location.search) || /#diag$/.test(location.hash)) {
+    var ua0 = navigator.userAgent || '';
+    var m0 = /Chrome\/(\d+)/.exec(ua0);
+    var box = document.createElement('div');
+    box.setAttribute('style', 'position:fixed;left:8px;right:8px;bottom:8px;z-index:9999;' +
+      'padding:10px 12px;border-radius:10px;background:rgba(0,0,0,.86);color:#eef1f8;' +
+      'font:12px/1.6 -apple-system,"PingFang SC",sans-serif;word-break:break-all');
+    box.textContent = '内核检测 · Chrome ' + (m0 ? m0[1] : '?') +
+      ' · 视口 ' + window.innerWidth + 'x' + window.innerHeight + ' @' + (window.devicePixelRatio || 1) + 'x' +
+      ' · ' + (window.__compatOk ? '通过' : '缺少 ' + need.join('/')) + '\n' + ua0;
+    (document.body || document.documentElement).appendChild(box);
+  }
+
   if (window.__compatOk) return;
 
   function render() {
