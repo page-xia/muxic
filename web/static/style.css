@@ -355,8 +355,8 @@ body.search-open{overflow:hidden}
 /* Phone */
 @media (max-width:860px){
   .detail-mode{display:none}
-  .lyric-panel{width:100%;height:40vh;max-height:290px;height:min(40vh,290px);margin:4px 0 14px}
-  .lyric-line{font-size:14px}
+  .lyric-panel{width:100%;height:46vh;max-height:420px;height:min(46vh,420px);margin:4px 0 14px}
+  .lyric-line{font-size:16px;line-height:1.6}
   .np-sheet:not(.cover-mode) .np-art{display:none}
   .np-sheet.cover-mode .np-art{display:block}
   .np-sheet.cover-mode .np-art img{width:78vw;max-width:330px;width:min(78vw,330px)}
@@ -437,3 +437,12 @@ button:focus, a:focus, input:focus, textarea:focus, select:focus {
 .rrow > .c { flex: none; }
 .rrow > span:nth-child(2) { flex: 1 1 auto; min-width: 0; }
 .rrow > svg { flex: none; }
+
+/* 车机 / 大屏手机：歌词再放大一档，别缩成中间一小块 */
+@media (min-width:600px) and (max-width:860px) {
+  .np-sheet { padding: 62px 24px 138px; }
+  .lyric-panel { height: 63vh; max-height: 700px; height: min(63vh, 700px); margin: 4px 0 14px; }
+  .lyric-lines { gap: 20px; }
+  .lyric-line { font-size: 21px; line-height: 1.7; padding: 0 22px; }
+  .lyric-line.active { transform: scale(1.03); }
+}
