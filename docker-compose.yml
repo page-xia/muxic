@@ -6,11 +6,11 @@ services:
     restart: unless-stopped
     network_mode: host
     environment:
-      MUSIC_SOURCES: kuwo,qq,migu,bodian
+      MUSIC_SOURCES: bodian,kuwo,migu
       SEARCH_SIZE: "10"
       SEARCH_TIMEOUT: "25"
       CACHE_DIR: /data/cache
-      CACHE_MAX_GB: "60"
+      CACHE_MAX_GB: "2"
       # OSS + CDN：部署脚本会写入 .env，compose 自动读取
       OSS_ENABLED: "${OSS_ENABLED:-0}"
       OSS_ENDPOINT: "${OSS_ENDPOINT:-oss-cn-shanghai-internal.aliyuncs.com}"
