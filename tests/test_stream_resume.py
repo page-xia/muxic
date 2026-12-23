@@ -55,6 +55,18 @@ class _FlakyUpstream(BaseHTTPRequestHandler):
         pass
 
 
+class _GoneUpstream(BaseHTTPRequestHandler):
+    """模拟 kuwo token 过期：上游一律 410。"""
+
+    def do_GET(self):  # noqa: N802
+        self.send_response(410)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
 class StreamResumeTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
@@ -67,13 +79,47 @@ class StreamResumeTests(unittest.IsolatedAsyncioTestCase):
         cls.httpd.shutdown()
         cls.httpd.server_close()
 
-    def _request(self, range_header=b"bytes=0-"):
+    def _request(self, range_header=b"bytes=0-", query=b""):
         scope = {
             "type": "http", "method": "GET", "path": "/api/stream/test", "raw_path": b"/api/stream/test",
-            "query_string": b"", "scheme": "http", "server": ("test", 80), "client": ("127.0.0.1", 1),
+            "query_string": query, "scheme": "http", "server": ("test", 80), "client": ("127.0.0.1", 1),
             "headers": [(b"range", range_header)],
         }
         return Request(scope)
+
+    async def test_expired_upstream_redirects_to_fresh_source(self):
+        """上游 410（链接过期）时服务端自己重解析一次并 302 到新 sid，客户端不用报错换源。"""
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _GoneUpstream)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            sid = "expiredtest00001"
+            rec = {
+                "id": sid, "name": "过期测试", "singers": "测试歌手", "album": "", "ext": "flac",
+                "size": 1000, "size_text": "", "duration": 180, "cover": "", "source": "fake",
+                "source_label": "fake", "bitrate": 0, "lyric": "",
+                "url": f"http://127.0.0.1:{srv.server_address[1]}/x.flac",
+                "headers": {}, "ts": 9_999_999_999,
+            }
+            music._remember(rec)
+            calls = []
+
+            def fake_resolve(name, singers, **kwargs):
+                calls.append((name, singers, kwargs))
+                return {"id": "fresh0000000001", "source": "kuwo"}
+
+            original = music.resolve
+            music.resolve = fake_resolve
+            try:
+                resp = await _serve(sid, self._request(), attachment=False)
+            finally:
+                music.resolve = original
+            self.assertEqual(resp.status_code, 302)
+            self.assertIn("/api/stream/fresh0000000001", resp.headers["location"])
+            self.assertIn("r=1", resp.headers["location"], "重定向要带 r=1，避免 410 反复重解析")
+            self.assertEqual(calls[0][0], "过期测试")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     async def test_body_is_complete_after_upstream_break(self):
         _FlakyUpstream.requests.clear()
@@ -101,6 +147,35 @@ class StreamResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cached.exists(), "完整的流应该被提交进缓存")
         self.assertEqual(cached.stat().st_size, len(PAYLOAD))
         self.assertFalse(cache.sidecar_for(cached).exists(), "下完就该清掉 sidecar")
+
+    async def test_mid_file_range_is_served_without_magic_check(self):
+        """浏览器播到一半断线后会用 Range: bytes=N- 续传；中段数据不是文件头，不能验音频魔数。
+
+        线上故障（2026-12-10 12:59）：续传请求首块是 FLAC 中段帧，被当成「核密/加密」回 502，
+        歌曲播到 30MB 左右就断，之后每次续传都 502。
+        """
+        sid = "rangetest000001"
+        rec = {
+            "id": sid, "name": "range", "singers": "", "album": "", "ext": "flac",
+            "size": len(PAYLOAD), "size_text": "", "duration": 180, "cover": "", "source": "fake",
+            "source_label": "fake", "bitrate": 0, "lyric": "", "url": self.base + "/audio/r.flac",
+            "headers": {}, "ts": 9_999_999_999,
+        }
+        music._remember(rec)
+        _FlakyUpstream.requests.clear()
+
+        resp = await _serve(sid, self._request(range_header=f"bytes={CUT_AT}-".encode()),
+                            attachment=False)
+        got = b""
+        async for chunk in resp.body_iterator:
+            got += chunk
+
+        self.assertEqual(resp.status_code, 206, "续传要原样回 206，不能因为中段不是文件头就 502")
+        self.assertEqual(got, PAYLOAD[CUT_AT:], "续传内容必须与上游对应区间逐字节一致")
+        self.assertEqual(resp.headers["content-range"],
+                         f"bytes {CUT_AT}-{len(PAYLOAD) - 1}/{len(PAYLOAD)}")
+        self.assertEqual(_FlakyUpstream.requests, [f"bytes={CUT_AT}-"])
+        self.assertIsNone(cache.find_local(sid), "只取中段的请求不应被当成完整文件缓存")
 
     async def test_resumes_from_part_after_process_restart(self):
         """进程重启后内存记录没了，靠 sidecar + .part 接着下，而不是回 410。"""
@@ -159,6 +234,25 @@ class StreamResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_FlakyUpstream.requests, [f"bytes={CUT_AT}-"],
                          "有内存记录时也要从 .part 断点续，不要整首重下")
         self.assertEqual(local.stat().st_size, len(PAYLOAD))
+
+
+class OriginAliasTests(unittest.TestCase):
+    """CDN 兜底回源抓到新 sid 后，必须把文件别名写到请求的旧 sid。"""
+
+    def test_alias_copies_to_requested_sid(self):
+        from app import cache, config, main
+        previous = config.CACHE_DIR
+        with tempfile.TemporaryDirectory() as tmp:
+            config.CACHE_DIR = tmp
+            try:
+                src = cache.path_for("newsid0000000001", "flac")
+                src.write_bytes(b"fLaC" + b"x" * 2048)
+                main._write_alias("oldsid0000000001", "flac", src)
+                dest = cache.path_for("oldsid0000000001", "flac")
+                self.assertTrue(dest.exists())
+                self.assertEqual(dest.read_bytes(), src.read_bytes())
+            finally:
+                config.CACHE_DIR = previous
 
 
 if __name__ == "__main__":

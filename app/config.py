@@ -1,13 +1,17 @@
 """配置：全部来自环境变量，容器里由 compose 注入。"""
 import os
+from pathlib import Path
 
 
 def _env(key: str, default: str = "") -> str:
     return os.environ.get(key, default).strip()
 
 
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+
 # 搜索源：kugou 实测 47s 才返回且 0 条，默认关闭
-SOURCES = [s for s in _env("MUSIC_SOURCES", "kuwo,qq,migu,bodian").split(",") if s]
+SOURCES = [s for s in _env("MUSIC_SOURCES", "bodian,kuwo,migu").split(",") if s]
 SOURCE_LABELS = {
     "netease": "网易云", "kuwo": "酷我", "qq": "QQ音乐",
     "migu": "咪咕", "kugou": "酷狗", "qianqian": "千千", "bodian": "波点", "fivesing": "5sing",
@@ -28,6 +32,8 @@ OSS_KEY_SECRET = _env("OSS_KEY_SECRET", "")
 OSS_AUDIO_PREFIX = _env("OSS_AUDIO_PREFIX", "audio")
 CDN_BASE = _env("CDN_BASE", "").rstrip("/")   # 例：https://cdn.example.com
 CDN_STATIC_BASE = _env("CDN_STATIC_BASE", "").rstrip("/")  # 例：https://cdn.example.com/web
+# 同根域名共享登录态（例 example.com → Cookie 域 .example.com）；留空 = host-only
+COOKIE_DOMAIN = _env("COOKIE_DOMAIN", "").lower().lstrip(".")
 
 UA = _env("UA", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                 "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")

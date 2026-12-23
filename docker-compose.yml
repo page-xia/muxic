@@ -19,6 +19,8 @@ services:
       OSS_KEY_SECRET: "${OSS_KEY_SECRET:-}"
       CDN_BASE: "${CDN_BASE:-}"
       CDN_STATIC_BASE: "${CDN_STATIC_BASE:-}"
+      # 同根域名共享登录态（例 example.com）；留空 = 仅当前域
+      COOKIE_DOMAIN: "${COOKIE_DOMAIN:-}"
       DB_PATH: /data/db/app.db
       SEED_PHONE: "${SEED_PHONE:-}"
       SEED_PASS: "${SEED_PASS:-}"

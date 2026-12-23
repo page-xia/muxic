@@ -39,6 +39,13 @@ class AutoEqParsingTests(unittest.TestCase):
         self.assertEqual([f["type"] for f in profile["filters"]], ["lowshelf", "peaking", "highshelf"])
         self.assertEqual(profile["filters"][1]["frequency"], 1928)
 
+    def test_profile_urls_prefer_the_china_reachable_mirror(self):
+        entry = {"profile_file": "results/oratory1990/over-ear/Sennheiser HD 800/Sennheiser HD 800 ParametricEQ.txt"}
+        urls = autoeq.profile_urls(entry)
+        self.assertTrue(urls[0].startswith("https://cdn.jsdelivr.net/gh/jaakkopasanen/AutoEq@"))
+        self.assertTrue(urls[0].endswith("Sennheiser%20HD%20800%20ParametricEQ.txt"))
+        self.assertIn("raw.githubusercontent.com", urls[1])
+
     def test_rejects_invalid_or_unsupported_filter_values(self):
         with self.assertRaises(ValueError):
             autoeq.parse_profile_text("Preamp: 0 dB\nFilter 1: ON NOTCH Fc 1000 Hz Gain 3 dB Q 1\n")
@@ -91,6 +98,99 @@ class AudioMetricStorageTests(unittest.TestCase):
                     "analyzed_at": 100.0,
                 })
                 self.assertIsNone(db.get_audio_metric("fedcba9876543210"))
+
+
+class AudioRoutingTests(unittest.TestCase):
+    def test_cdn_url_switches_to_audiofx_route(self):
+        from app import cache, config
+        previous = config.CDN_BASE
+        config.CDN_BASE = "https://cdn.test"
+        try:
+            self.assertEqual(cache.cdn_url("0123456789abcdef", "flac"), "https://cdn.test/audio/0123456789abcdef.flac")
+            self.assertEqual(cache.cdn_url("0123456789abcdef", "flac", audiofx=True),
+                             "https://cdn.test/audio-eq/0123456789abcdef.flac")
+        finally:
+            config.CDN_BASE = previous
+
+    def test_audiofx_origin_route_is_registered(self):
+        from app.main import app
+        # FastAPI 新版把 include_router 收成 _IncludedRouter，用 openapi 拿扁平路径
+        paths = set(app.openapi()["paths"])
+        self.assertIn("/audio-eq/{fname}", paths)
+        self.assertIn("/audio/{fname}", paths)
+
+    def test_cdn_origin_sends_cors_headers_for_plain_audio(self):
+        # 音效开启时 <audio crossOrigin=anonymous>：CDN 回源响应缺 CORS 头会被判 Format error
+        import asyncio
+        import tempfile
+        from starlette.requests import Request
+        from app import cache, config
+        from app.main import cdn_origin
+        previous = config.CACHE_DIR
+        with tempfile.TemporaryDirectory() as tmp:
+            config.CACHE_DIR = tmp
+            try:
+                path = cache.path_for("0123456789abcdef", "flac")
+                path.write_bytes(b"fLaC" + b"\0" * 256)
+                request = Request({"type": "http", "method": "GET", "path": f"/audio/{path.name}",
+                                   "headers": [], "query_string": b""})
+                response = asyncio.run(cdn_origin(path.name, request))
+                self.assertEqual(response.headers["access-control-allow-origin"], "*")
+                self.assertIn("content-range", response.headers["access-control-expose-headers"].lower())
+            finally:
+                config.CACHE_DIR = previous
+
+
+class AudioAnalysisQueueTests(unittest.TestCase):
+    def setUp(self):
+        self.saved = (audio_analysis._pending, audio_analysis._waiting_for_cache,
+                      audio_analysis._failed_until, audio_analysis._executor)
+        audio_analysis._pending = set()
+        audio_analysis._waiting_for_cache = set()
+        audio_analysis._failed_until = {}
+
+        class _Executor:
+            def __init__(self):
+                self.submitted = []
+
+            def submit(self, fn, *args):
+                self.submitted.append(args)
+
+        self.executor = _Executor()
+        audio_analysis._executor = self.executor
+
+    def tearDown(self):
+        (audio_analysis._pending, audio_analysis._waiting_for_cache,
+         audio_analysis._failed_until, audio_analysis._executor) = self.saved
+
+    def test_request_without_file_waits_for_cache_then_queues_once(self):
+        with patch.object(db, "get_audio_metric", return_value=None):
+            self.assertEqual(audio_analysis.request_analysis("0123456789abcdef")[0], "pending")
+            self.assertEqual(audio_analysis.request_analysis("0123456789abcdef")[0], "pending")
+        self.assertEqual(self.executor.submitted, [])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "0123456789abcdef.flac"
+            path.write_bytes(b"fLaC")
+            audio_analysis.on_audio_cached("0123456789abcdef", path)
+            audio_analysis.on_audio_cached("0123456789abcdef", path)
+        self.assertEqual(len(self.executor.submitted), 1)
+
+    def test_request_rejects_bad_sid(self):
+        with self.assertRaises(ValueError):
+            audio_analysis.request_analysis("../../etc/passwd")
+
+
+    def test_resolves_packaged_ffmpeg_when_system_binary_is_absent(self):
+        import sys
+        import types
+
+        fake = types.SimpleNamespace(get_ffmpeg_exe=lambda: "/opt/bundled/ffmpeg")
+        with patch.dict(sys.modules, {"imageio_ffmpeg": fake}), \
+             patch.object(audio_analysis.shutil, "which", return_value=None), \
+             patch.dict(audio_analysis.os.environ, {}, clear=False):
+            audio_analysis.os.environ.pop("FFMPEG_BIN", None)
+            self.assertEqual(audio_analysis.ffmpeg_path(), "/opt/bundled/ffmpeg")
+            self.assertTrue(audio_analysis.ffmpeg_available())
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 """音频缓存：本地磁盘 LRU + OSS 上传 + CDN 直链。"""
 import json
 import os
+import queue
 import threading
 import time
 from pathlib import Path
@@ -36,6 +37,22 @@ def path_for(sid: str, ext: str) -> Path:
     return Path(config.CACHE_DIR) / f"{sid}.{(ext or 'mp3').lower()}"
 
 
+def looks_audio(path: Path) -> bool:
+    """缓存文件头必须是浏览器能放的音频；kuwo 偶尔会把加密容器伪装成 audio/x-flac。"""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(8)
+    except OSError:
+        return False
+    if len(head) < 4:
+        return False
+    if head[:3] == b"ID3":
+        return True
+    if head[:4] in (b"fLaC", b"OggS", b"RIFF", b"MAC ", b"FORM") or head[4:8] == b"ftyp":
+        return True
+    return head[0] == 0xFF and (head[1] & 0xE0) == 0xE0
+
+
 def find_local(sid: str):
     """按 id 在缓存目录里找已落盘的音频（容器重启后内存没了也能播）。
 
@@ -44,7 +61,15 @@ def find_local(sid: str):
     for p in Path(config.CACHE_DIR).glob(f"{sid}.*"):
         ext = p.suffix.lstrip(".").lower()
         if p.is_file() and ext in AUDIO_EXTS:
-            return p, ext
+            if looks_audio(p):
+                return p, ext
+            print(f"[cache] drop non-audio {p.name}", flush=True)
+            try:
+                p.unlink()
+                sidecar_for(p).unlink(missing_ok=True)
+                p.with_name(p.name + ".part").unlink(missing_ok=True)
+            except OSError:
+                pass
     return None
 
 
@@ -166,7 +191,9 @@ def _upload(sid: str, ext: str, local: Path):
     if not b:
         return
     try:
-        b.put_object_from_file(key_for(sid, ext), str(local))
+        import mimetypes
+        ctype = mimetypes.guess_type(local.name)[0] or "application/octet-stream"
+        b.put_object_from_file(key_for(sid, ext), str(local), headers={"Content-Type": ctype})
         print(f"[oss] uploaded {local.name} ({local.stat().st_size}B)", flush=True)
     except Exception as err:
         print(f"[oss] upload failed {local.name}: {err}", flush=True)
@@ -209,6 +236,13 @@ def release(sid: str):
 
 def commit(tmp: Path, final: Path):
     """下载完整后落盘并触发 OSS 上传。试听片段（<30s）直接丢掉，不写缓存也不上 CDN。"""
+    if not looks_audio(tmp):
+        print(f"[cache] reject non-audio {final.name}", flush=True)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False
     dur = probe.seconds(tmp)
     if dur is not None and 0 < dur < 30:
         print(f"[cache] reject short {final.name}: {dur:.0f}s", flush=True)
@@ -278,11 +312,50 @@ def resume_async(sid: str, url: str, ext: str, headers: dict, total: int):
     """客户端中途断流后，后台把 `.part` 续传到完整，再落盘 + 传 OSS。
 
     这就是「边播边缓存」：已经流下去的字节不算白费，下次播放直接命中本地/CDN。
+    播放走 CDN，后台预热不占客户端带宽，所以不做串行/让路，几首可以并行下。
     """
     if not claim(sid):
         return
     threading.Thread(target=_resume, args=(sid, url, ext, dict(headers or {}), int(total or 0)),
                      daemon=True).start()
+
+
+# 预热单独排队：固定 worker 数，避免大量客户端同时预热时瞬间拉起几千个下载线程
+_warm_queue = queue.Queue(maxsize=2000)
+_warm_queued = set()
+_warm_lock = threading.Lock()
+_warm_started = False
+
+
+def _warm_worker():
+    while True:
+        sid, url, ext, headers, total = _warm_queue.get()
+        try:
+            if claim(sid):
+                _resume(sid, url, ext, dict(headers or {}), int(total or 0))
+        finally:
+            with _warm_lock:
+                _warm_queued.discard(sid)
+            _warm_queue.task_done()
+
+
+def warm_async(sid: str, url: str, ext: str, headers: dict, total: int):
+    """把预热任务放进全局队列；播放断流仍走 resume_async，保证播放优先。"""
+    global _warm_started
+    with _warm_lock:
+        if sid in _warm_queued or sid in _running:
+            return
+        _warm_queued.add(sid)
+        if not _warm_started:
+            for _ in range(4):
+                threading.Thread(target=_warm_worker, daemon=True).start()
+            _warm_started = True
+    try:
+        _warm_queue.put_nowait((sid, url, ext, dict(headers or {}), int(total or 0)))
+    except queue.Full:
+        with _warm_lock:
+            _warm_queued.discard(sid)
+        print(f"[warm] queue full, drop {sid}", flush=True)
 
 
 def _resume(sid: str, url: str, ext: str, headers: dict, total: int):
@@ -317,8 +390,10 @@ def _resume(sid: str, url: str, ext: str, headers: dict, total: int):
                 break
             time.sleep(1)
         if part.exists() and part.stat().st_size > 0 and (not total or part.stat().st_size >= total):
-            commit(part, local)
-            print(f"[resume] {local.name} cached ({local.stat().st_size}B)", flush=True)
+            if commit(part, local):
+                print(f"[resume] {local.name} cached ({local.stat().st_size}B)", flush=True)
+            else:
+                print(f"[resume] {sid} 非音频，已丢弃", flush=True)
         else:
             print(f"[resume] {sid} incomplete, kept part", flush=True)
     except Exception as err:

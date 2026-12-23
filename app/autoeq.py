@@ -73,9 +73,17 @@ def search_profiles(profiles, query: str, limit: int = 30):
     return [{"id": p["id"], "name": p["name"], "source": p["source"]} for p in matches[:max(1, min(50, int(limit)))] ]
 
 
+def profile_urls(entry):
+    path = quote(entry["profile_file"], safe="/")
+    return [
+        # jsDelivr mirrors GitHub and is reachable from mainland China hosts.
+        f"https://cdn.jsdelivr.net/gh/{AUTOEQ_REPOSITORY}@{AUTOEQ_COMMIT}/{path}",
+        f"https://raw.githubusercontent.com/{AUTOEQ_REPOSITORY}/{AUTOEQ_COMMIT}/{path}",
+    ]
+
+
 def profile_url(entry):
-    encoded_path = quote(entry["profile_file"], safe="/")
-    return f"https://raw.githubusercontent.com/{AUTOEQ_REPOSITORY}/{AUTOEQ_COMMIT}/{encoded_path}"
+    return profile_urls(entry)[0]
 
 
 def parse_profile_text(text: str):
@@ -120,14 +128,29 @@ async def fetch_profile(profile_id: str, profiles, cache_dir):
     cache_path = Path(cache_dir) / f"autoeq-profiles/{profile_id}.json"
     if cache_path.is_file():
         return json.loads(cache_path.read_text(encoding="utf-8"))
+    text = None
+    missing = 0
+    last_error = None
     async with httpx.AsyncClient(timeout=12, follow_redirects=True) as client:
-        response = await client.get(profile_url(entry), headers={"User-Agent": "music-web/1.0"})
-    if response.status_code == 404:
-        raise FileNotFoundError(entry["profile_file"])
-    response.raise_for_status()
+        for url in profile_urls(entry):
+            try:
+                response = await client.get(url, headers={"User-Agent": "music-web/1.0"})
+            except httpx.HTTPError as err:
+                last_error = err
+                continue
+            if response.status_code == 404:
+                missing += 1
+                continue
+            response.raise_for_status()
+            text = response.text
+            break
+    if text is None:
+        if missing == len(profile_urls(entry)):
+            raise FileNotFoundError(entry["profile_file"])
+        raise last_error or RuntimeError("AutoEq profile download failed")
     profile = {
         **entry,
-        **parse_profile_text(response.text),
+        **parse_profile_text(text),
         "commit": AUTOEQ_COMMIT,
     }
     cache_path.parent.mkdir(parents=True, exist_ok=True)

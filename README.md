@@ -100,7 +100,8 @@ CACHE_MAX_GB=60
 | POST | `/api/logout` | 清 Cookie |
 | GET | `/api/me` | 当前账号 + 歌单列表（含歌曲数） |
 | GET | `/api/playlists/{id}` | 歌单全部歌曲 |
-| POST | `/api/playlists/{id}/add` | `{items:[{sid,name,singers,...}]}` 批量加歌 |
+| POST | `/api/playlists/{id}/add` | `{items:[{sid,name,singers,...}]}` 批量加歌，按 歌名+歌手 判重（忽略全半角/空格/大小写），返回 `{added,skipped}` |
+| POST | `/api/playlists/{id}/copy` | `{from,rows:[行id]}` 从另一个歌单整行复制（sid/歌词原样带走），同样判重 |
 | POST | `/api/import` | `{url}` 导入网易云歌单（异步任务），返回 `{job}` |
 | GET | `/api/import/{job}` | 任务状态 `{status,added,total,name,error}` |
 | GET | `/api/likes` | 当前账号「我的喜欢」的全部 key（归一化 歌名+歌手） |
@@ -114,6 +115,31 @@ CACHE_MAX_GB=60
 | GET | `/api/stats` | 缓存文件数/体积/OSS/CDN 状态 |
 | POST | `/api/warm/{id}` | 后台整首预热（播放器点击时调用） |
 | GET | `/audio/{id}.{ext}` | CDN 回源口，只服务已缓存文件，缺失时从 OSS 恢复 |
+| POST | `/api/mcp/code` | 生成 MCP 一次性配对码（登录态，10 分钟、用一次） |
+| POST | `/api/mcp/pair` | `{code,name?}` 配对码换 token（公开接口，按 IP 限流） |
+| POST | `/api/mcp/token` | 登录态直接生成 token（客户端只能填 header 时用） |
+| GET | `/api/mcp/tokens` | 当前账号已配对的客户端 |
+| DELETE | `/api/mcp/tokens/{id}` | 撤销某个 token |
+
+## MCP（让 AI 管理歌单）
+
+线上入口 `https://music.example.com/mcp/`，Streamable HTTP + Bearer token。
+
+1. 登录网页，右上角 **MCP** 图标 → **生成配对码**（8 位，10 分钟、只能用一次）。
+2. 把配对码交给 agent/脚本换 token：`POST /api/mcp/pair {"code":"ABCD2345"}`；
+   客户端只能填 header 的话，直接点 **直接生成 token**，把 `mcp_...` 粘进配置。
+3. 客户端配置（示例）：
+
+```json
+{"mcpServers": {"muxic": {
+  "url": "https://music.example.com/mcp/",
+  "headers": {"Authorization": "Bearer mcp_xxx"}
+}}}
+```
+
+工具：`list_playlists` / `list_songs` / `search_songs` / `create_playlist` /
+`add_songs` / `copy_songs` / `remove_songs`，全部按 uid 隔离，单次批量上限 200 行。
+没带 token 的请求直接 401；token 只存 sha256，泄露后网页里一键撤销。
 
 ## 界面结构（移动端，参考网易云版式）
 
@@ -138,6 +164,8 @@ CACHE_MAX_GB=60
 - 外链跳系统浏览器；下载交给 `DownloadManager`
 - 网页通过 `window.MusicHost.setPlaying(bool)` 通知原生，原生起 `PlaybackService`
   （前台服务 + 常驻通知），避免后台播放被系统回收
+- `MusicHost.isWifi()` 查当前是不是连着 Wi-Fi；网页初始化完成后只要在 Wi-Fi 下就自动开播
+  （接着上次的队列/进度，没有存档就放「每日推荐」），蜂窝网络仍只在「上次正在放 + 6 小时内」续播
 - 返回键优先网页后退
 
 构建：
@@ -163,6 +191,9 @@ ANDROID_SDK=G:/ai/music/android-sdk/sdk JAVA_HOME="G:\ai\music\jdk-17.0.21.1+2" 
 - **歌单播放要先匹配音源**：点一首歌会先搜（约 3–4s），期间显示「正在匹配音源」；结果写回该行，下一首会自动预解析。
 - **队列跟随列表**：从歌单/搜索结果点播放，整个列表都会进队列，上一首/下一首在列表内走。
 - **循环模式**：底部左侧按钮切换 列表循环（默认）/ 单曲循环 / 随机播放，选择记在 localStorage。
+- **随机播放是伪随机**：进随机模式时按「当前这首 + 一个 seed」洗出一整轮固定顺序（`musicShuffleOrder`），
+  所以「下一首 / 预热后面 3 首 / 提前测 R128」都按真实播放顺序来；以前每首现抽 `Math.random()`，预取等于瞎猜。
+  进随机、换队列、刷新恢复都会重新洗一轮；上一首/下一首也走这条顺序。
 - 播放卡住 20s 没出数据会自动换一次源重试，再不行跳下一首。
 - **下一首预热**：开播即解析下一首；剩 30 秒时再拉下一首的第一块就主动断开——
   服务端会因此把整首续传落盘并推 OSS，切歌时直接命中缓存/CDN，几乎无感。
@@ -179,4 +210,8 @@ ANDROID_SDK=G:/ai/music/android-sdk/sdk JAVA_HOME="G:\ai\music\jdk-17.0.21.1+2" 
 - **播放详情**：`#np` 默认「歌词」视图，`#detailMode` / `#lyricToggle` 切「封面」。歌词来自 `/api/lyrics/{sid}`（来源 sid，缺失时按歌名回查），LRC 由 `app/lyrics.py` 解析，播放时二分查找高亮并自动居中。
 - **进度环**：迷你播放键 `#play` 内含 `#playring`（`pathLength=100`，改 `stroke-dashoffset`），随 `timeupdate` 更新。
 - **Pad / 桌面**：`@media (min-width:861px)` 起详情页为「左封面 + 右歌词」两栏；1024–1279px 额外压缩侧栏到 76px。
-- **Android 桥**（`MusicHost`）：`setPlaying(bool)`、`setMeta(title, artist, cover, durationSeconds)`、`setProgress(positionSeconds, durationSeconds)`，原生侧据此更新 MediaSession 元数据、封面大图与通知进度条。
+- **Android 桥**（`MusicHost`）：`setPlaying(bool)`、`setMeta(title, artist, cover, durationSeconds)`、`setProgress(positionSeconds, durationSeconds)`、`isWifi()`，原生侧据此更新 MediaSession 元数据、封面大图与通知进度条；`isWifi()` 不存在时（老版本壳）网页退回 `navigator.connection.type === 'wifi'`。
+
+## 家庭 K 歌（KTV）
+
+KTV 已拆分为独立项目 `G:\ai\ktv`（电视 / 手机遥控 / 评分），不在本服务内。

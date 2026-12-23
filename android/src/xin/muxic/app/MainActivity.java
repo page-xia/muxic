@@ -10,6 +10,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.Settings;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -19,6 +20,7 @@ import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -28,8 +30,10 @@ public class MainActivity extends Activity {
 
     static final String HOST = "music.example.com";   // 改成你自己的域名
     static final String HOME = "https://" + HOST + "/";
-    private static MainActivity INSTANCE;
+    static MainActivity INSTANCE;
     private WebView web;
+    private NativePlayer nativePlayer;
+    private boolean destroyed = false;
     private boolean playing = false;
     private boolean serviceStarted = false;
     private int autoRetry = 0;
@@ -61,6 +65,12 @@ public class MainActivity extends Activity {
 
         web.setWebViewClient(new WebViewClient() {
             @Override
+            public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                // 播放音频命中本地缓存就直接回文件；未命中则边播边写缓存
+                return AudioCache.intercept(MainActivity.this, r);
+            }
+
+            @Override
             public void onReceivedError(WebView v, WebResourceRequest r, android.webkit.WebResourceError e) {
                 if (r != null && r.isForMainFrame()) {
                     showOffline(v);
@@ -82,6 +92,7 @@ public class MainActivity extends Activity {
         });
         web.setWebChromeClient(new WebChromeClient());
         web.addJavascriptInterface(new HostBridge(), "MusicHost");
+        nativePlayer = new NativePlayer(this);
 
         web.setDownloadListener(new DownloadListener() {
             @Override
@@ -105,6 +116,7 @@ public class MainActivity extends Activity {
         });
 
         setContentView(web);
+        AudioCache.init(this);
         askNotificationPermission();
         web.loadUrl(HOME);
     }
@@ -198,13 +210,105 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void prefetch(final String url) {
+            AudioCache.prefetch(MainActivity.this, url);
+        }
+
+        @JavascriptInterface
+        public String cacheInfo() {
+            return AudioCache.cacheInfo();
+        }
+
+        @JavascriptInterface
+        public void clearCache() {
+            AudioCache.clear();
+        }
+
+        @JavascriptInterface
         public void toastMsg(final String msg) {
             toast(msg);
         }
 
         @JavascriptInterface
+        public void playerLoad(final String url, final boolean autoplay) {
+            runOnUiThread(new Runnable() {
+                public void run() { if (nativePlayer != null) nativePlayer.load(url, autoplay); }
+            });
+        }
+
+        @JavascriptInterface
+        public void playerPlay() {
+            runOnUiThread(new Runnable() {
+                public void run() { if (nativePlayer != null) nativePlayer.play(); }
+            });
+        }
+
+        @JavascriptInterface
+        public void playerPause() {
+            runOnUiThread(new Runnable() {
+                public void run() { if (nativePlayer != null) nativePlayer.pause(); }
+            });
+        }
+
+        @JavascriptInterface
+        public void playerSeekTo(final int ms) {
+            runOnUiThread(new Runnable() {
+                public void run() { if (nativePlayer != null) nativePlayer.seekTo(ms); }
+            });
+        }
+
+        @JavascriptInterface
+        public void playerSetVolume(final float volume) {
+            runOnUiThread(new Runnable() {
+                public void run() { if (nativePlayer != null) nativePlayer.setVolume(volume); }
+            });
+        }
+
+        @JavascriptInterface
+        public void playerStop() {
+            runOnUiThread(new Runnable() {
+                public void run() { if (nativePlayer != null) nativePlayer.stop(); }
+            });
+        }
+
+        @JavascriptInterface
+        public String playerState() {
+            return nativePlayer == null ? "{}" : nativePlayer.stateJson();
+        }
+
+        @JavascriptInterface
+        public String deviceKey() {
+            // ANDROID_ID：卸载重装不变（Android 8+ 按签名+用户+设备派生），
+            // 且别的应用读不到我们这个值，可以当设备凭据用。
+            try {
+                String id = Settings.Secure.getString(getContentResolver(), Settings.Secure.ANDROID_ID);
+                return id == null ? "" : id;
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public boolean isWifi() {
+            // 「连着 Wi-Fi 打开 App 就自动开播」用：活动网络必须是 Wi-Fi 且能上网，不认蜂窝数据
+            try {
+                android.net.ConnectivityManager cm =
+                        (android.net.ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm == null) return false;
+                android.net.Network net = cm.getActiveNetwork();
+                if (net == null) return false;
+                android.net.NetworkCapabilities cap = cm.getNetworkCapabilities(net);
+                return cap != null
+                        && cap.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                        && cap.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
         public String version() {
-            return "1.9.0";
+            return "1.11.4";
         }
     }
 
@@ -233,8 +337,16 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 原生播放器把状态推回页面；调用点都在主线程。 */
+    void emitPlayerEvent(String json) {
+        if (destroyed || web == null) return;
+        web.evaluateJavascript("window.__nativePlayerEvent&&window.__nativePlayerEvent(" + json + ")", null);
+    }
+
     @Override
     protected void onDestroy() {
+        destroyed = true;
+        if (nativePlayer != null) nativePlayer.release();
         stopService(new Intent(this, PlaybackService.class));
         serviceStarted = false;
         if (INSTANCE == this) INSTANCE = null;

@@ -6,6 +6,7 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -23,7 +24,19 @@ WEB_DIR = APP_DIR.parent / "web"
 AUTOEQ_PROFILES = autoeq.load_index()
 cache.set_audio_commit_callback(audio_analysis.on_audio_cached)
 COOKIE = "mw_auth"
-COOKIE_MAX_AGE = 30 * 24 * 3600
+COOKIE_MAX_AGE = 365 * 24 * 3600
+
+
+def cookie_domain(request: Request) -> str | None:
+    """同根域名共享登录态：*.example.com 共用一个 mw_auth（由 COOKIE_DOMAIN 配置）。
+
+    本机/其它域名调试时返回 None（host-only），不影响本地开发。
+    """
+    host = (request.url.hostname or "").lower()
+    root = config.COOKIE_DOMAIN
+    if root and (host == root or host.endswith("." + root)):
+        return "." + root
+    return None
 
 MIME = {
     "mp3": "audio/mpeg", "flac": "audio/flac", "m4a": "audio/mp4", "aac": "audio/aac",
@@ -32,6 +45,15 @@ MIME = {
 
 app = FastAPI(title="musicdl web", docs_url=None, redoc_url=None)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+# MCP：装不上就只是没有 /mcp，不影响播放
+try:
+    from . import mcp_server
+except Exception as _mcp_err:  # noqa: BLE001
+    mcp_server = None
+    print(f"[mcp] 未启用: {type(_mcp_err).__name__}: {_mcp_err}", flush=True)
+else:
+    app.mount("/mcp", mcp_server.build_asgi_app())
 
 
 # ---------------- 账号 ----------------
@@ -45,6 +67,27 @@ def require_uid(request: Request) -> int:
     if not uid:
         raise HTTPException(401, "请先登录")
     return uid
+
+
+# ---------------- 设备凭据：卸载重装/清 cookie 后免登录 ----------------
+_dev_fails = {}   # ip -> [timestamps]
+
+
+def _bind_device(body, uid: int):
+    """登录成功时把设备绑到账号。
+
+    App 传 device_key（ANDROID_ID，卸载重装不变、且按签名派生），服务端只存 HMAC。
+    web 没有这种稳定标识，由服务端签一个长期 token 回给前端存 localStorage。
+    """
+    dk = str(body.get("device_key") or "").strip()
+    if dk:
+        db.bind_device("android", dk, uid)
+        return None
+    token = str(body.get("device_token") or "").strip()
+    if not token or len(token) < 16 or len(token) > 128:
+        token = secrets.token_urlsafe(32)
+    db.bind_device("web", token, uid)
+    return token
 
 
 @app.post("/api/login")
@@ -62,9 +105,10 @@ async def api_login(request: Request):
         raise HTTPException(401, "账号或密码不对")
     _fails.pop(phone, None)
     exp = int(now + COOKIE_MAX_AGE)
-    resp = JSONResponse({"ok": True, "phone": phone})
+    resp = JSONResponse({"ok": True, "phone": phone, "device_token": _bind_device(body, user["id"])})
     resp.set_cookie(COOKIE, db.sign(user["id"], exp), max_age=COOKIE_MAX_AGE,
-                    httponly=True, samesite="lax", secure=True, path="/")
+                    httponly=True, samesite="lax", secure=True, path="/",
+                    domain=cookie_domain(request))
     return resp
 
 
@@ -88,17 +132,61 @@ async def api_register(request: Request):
     db.default_playlist(uid)   # 新号默认带「我的喜欢」
     _regs[ip] = hist + [now]
     exp = int(now + COOKIE_MAX_AGE)
-    resp = JSONResponse({"ok": True, "phone": phone})
+    resp = JSONResponse({"ok": True, "phone": phone, "device_token": _bind_device(body, uid)})
     resp.set_cookie(COOKIE, db.sign(uid, exp), max_age=COOKIE_MAX_AGE,
-                    httponly=True, samesite="lax", secure=True, path="/")
+                    httponly=True, samesite="lax", secure=True, path="/",
+                    domain=cookie_domain(request))
     print(f"[register] {phone} ip={ip}", flush=True)
     return resp
 
 
 @app.post("/api/logout")
-async def api_logout():
+async def api_logout(request: Request):
+    """退出登录：必须顺手解绑本机，否则下次启动又被设备凭据自动登回来。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    dk = str(body.get("device_key") or "").strip()
+    token = str(body.get("device_token") or "").strip()
+    if dk:
+        db.unbind_device("android", dk)
+    if token:
+        db.unbind_device("web", token)
     resp = JSONResponse({"ok": True})
-    resp.delete_cookie(COOKIE, path="/")
+    resp.delete_cookie(COOKIE, path="/", domain=cookie_domain(request))
+    return resp
+
+
+@app.post("/api/device-login")
+async def api_device_login(request: Request):
+    """设备凭据换登录态：App 用 ANDROID_ID，web 用登录时下发的长期 token。"""
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "bad body")
+    ip = request.client.host if request.client else "-"
+    now = time.time()
+    hist = [t for t in _dev_fails.get(ip, []) if now - t < 600]
+    if len(hist) >= 30:
+        raise HTTPException(429, "尝试次数过多，请稍后再试")
+    dk = str(body.get("device_key") or "").strip()
+    token = str(body.get("device_token") or "").strip()
+    uid = db.device_uid("android", dk) if dk else None
+    if not uid and token:
+        uid = db.device_uid("web", token)
+    if not uid:
+        _dev_fails[ip] = hist + [now]
+        raise HTTPException(401, "设备未绑定")
+    user = db.get_user_by_id(uid)
+    if not user:
+        raise HTTPException(401, "账号不存在")
+    _dev_fails.pop(ip, None)
+    exp = int(now + COOKIE_MAX_AGE)
+    resp = JSONResponse({"ok": True, "phone": user["phone"], "device_token": token or None})
+    resp.set_cookie(COOKIE, db.sign(uid, exp), max_age=COOKIE_MAX_AGE,
+                    httponly=True, samesite="lax", secure=True, path="/",
+                    domain=cookie_domain(request))
     return resp
 
 
@@ -221,7 +309,78 @@ async def api_playlist_add(pid: int, request: Request, uid: int = Depends(requir
     body = await request.json()
     items = body.get("items") or ([body["item"]] if body.get("item") else [])
     added = db.add_songs(pid, items)
-    return {"ok": True, "added": added}
+    return {"ok": True, "added": added, "skipped": max(0, len(items) - added)}
+
+
+@app.post("/api/playlists/{pid}/copy")
+async def api_playlist_copy(pid: int, request: Request, uid: int = Depends(require_uid)):
+    """批量把某个歌单里的若干行复制到目标歌单（前端批量「加入歌单」用）。
+
+    源记录由服务端按行 id 取出，sid/歌词/时长原样带走；前端只报行号和源歌单，
+    免得再把行号当 sid 传过来。
+    """
+    body = await request.json()
+    src = int(body.get("from") or 0)
+    rows = body.get("rows") or []
+    if not db.own_playlist(uid, pid):
+        raise HTTPException(404, "歌单不存在")
+    if not db.own_playlist(uid, src):
+        raise HTTPException(404, "源歌单不存在")
+    items = db.songs_for_copy(src, rows)
+    added = db.add_songs(pid, items)
+    return {"ok": True, "added": added, "total": len(items), "skipped": max(0, len(items) - added)}
+
+
+@app.post("/api/mcp/code")
+async def api_mcp_code(request: Request, uid: int = Depends(require_uid)):
+    """生成一次性配对码（10 分钟有效，用一次就作废）。"""
+    code, expires_at = db.mcp_issue_code(uid)
+    base = str(request.base_url).rstrip("/")
+    return {"code": code, "expires_at": expires_at, "ttl": db.MCP_CODE_TTL,
+            "endpoint": base + "/mcp/", "pair_url": base + "/api/mcp/pair"}
+
+
+@app.get("/api/mcp/tokens")
+async def api_mcp_tokens(uid: int = Depends(require_uid)):
+    return {"tokens": db.mcp_list_tokens(uid)}
+
+
+@app.delete("/api/mcp/tokens/{tid}")
+async def api_mcp_revoke(tid: int, uid: int = Depends(require_uid)):
+    return {"ok": db.mcp_revoke_token(uid, tid)}
+
+
+_mcp_pair_hits = {}
+
+
+@app.post("/api/mcp/pair")
+async def api_mcp_pair(request: Request):
+    """用配对码换长期 token。码一次性、10 分钟过期，接口本身按 IP 限流。"""
+    ip = (request.headers.get("x-real-ip") or (request.client.host if request.client else "") or "").strip()
+    now = time.time()
+    hits = [t for t in _mcp_pair_hits.get(ip, []) if now - t < 60]
+    if len(hits) >= 20:
+        raise HTTPException(429, "尝试太频繁，等一分钟")
+    hits.append(now)
+    _mcp_pair_hits[ip] = hits
+    body = await request.json()
+    uid = db.mcp_redeem_code(str(body.get("code") or ""))
+    if not uid:
+        raise HTTPException(400, "配对码无效或已过期")
+    token = db.mcp_new_token(uid, str(body.get("name") or "")[:40])
+    return {"token": token, "endpoint": str(request.base_url).rstrip("/") + "/mcp/"}
+
+
+@app.post("/api/mcp/token")
+async def api_mcp_token(request: Request, uid: int = Depends(require_uid)):
+    """直接给当前账号生成一个 token（客户端只能填 header 时用）。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    name = str((body or {}).get("name") or "").strip()[:40]
+    token = db.mcp_new_token(uid, name)
+    return {"token": token, "endpoint": str(request.base_url).rstrip("/") + "/mcp/"}
 
 
 @app.post("/api/playlists")
@@ -279,7 +438,8 @@ async def api_resolve(request: Request, uid: int = Depends(require_uid)):
     item = await asyncio.to_thread(music.resolve, body.get("name", ""), body.get("singers", ""),
                                    exclude=[str(x) for x in exclude],
                                    want=int(body.get("duration") or 0),
-                                   exclude_sids=[str(x) for x in exclude_sids])
+                                   exclude_sids=[str(x) for x in exclude_sids],
+                                   warm=bool(body.get("warm")))
     if not item:
         raise HTTPException(404, "没搜到这首歌，换个源或稍后再试")
     if row:
@@ -356,8 +516,10 @@ async def api_lyrics(sid: str, uid: int = Depends(require_uid)):
 
 
 @app.on_event("startup")
-def _startup():
+async def _startup():
     db.init()
+    if mcp_server is not None:
+        asyncio.create_task(mcp_server.keep_sessions())
     phone = config.SEED_PHONE
     if phone and not db.get_user(phone):
         uid = db.create_user(phone, config.SEED_PASS)
@@ -443,14 +605,33 @@ def _file_response(path: Path, request: Request, rec, attachment: bool):
     return FileResponse(path, media_type=mime, headers=headers)
 
 
-async def _serve(sid: str, request: Request, attachment: bool, audiofx: bool = False):
+def _write_alias(old_sid: str, old_ext: str, src: Path):
+    """兜底回源抓到新 sid 后，同时把对象写到请求的旧 sid，避免每个 CDN 边缘重复回源。"""
+    try:
+        if not src.exists() or src.stat().st_size == 0:
+            return
+        if src.stem == old_sid and src.suffix.lstrip(".").lower() == (old_ext or "").lower():
+            return
+        dest = cache.path_for(old_sid, old_ext)
+        if dest != src and not dest.exists():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dest)
+        cache.upload_async(old_sid, old_ext, dest)
+    except OSError as err:
+        print(f"[alias] {old_sid} failed: {type(err).__name__}: {err}", flush=True)
+
+
+async def _serve(sid: str, request: Request, attachment: bool, audiofx: bool = False,
+                 allow_redirect: bool = True, alias: tuple | None = None, resolved: bool = False):
     rec = music.get(sid)
     if not rec:
         # 内存里的搜索结果没了（容器重启/过期），但磁盘上有缓存就照样能放
         found = cache.find_local(sid)
         if found:
             local, ext = found
-            if config.CDN_BASE and not attachment:
+            if alias:
+                _write_alias(alias[0], alias[1], local)
+            if allow_redirect and config.CDN_BASE and not attachment:
                 return RedirectResponse(cache.cdn_url(sid, ext, audiofx=audiofx), status_code=302)
             cache.touch(local)
             return _file_response(local, request, {"ext": ext, "singers": "", "name": sid, "id": sid},
@@ -458,15 +639,40 @@ async def _serve(sid: str, request: Request, attachment: bool, audiofx: bool = F
         # 只下了一半的歌：靠 sidecar 里的上游地址接着拉
         rec = cache.read_sidecar(sid)
         if not rec:
+            # 服务端重启后内存记录会丢；用 DB 里的歌名重新解析，别直接 410 让客户端跳歌
+            if not resolved:
+                row = db.song_by_sid(sid)
+                if row and row.get("name"):
+                    try:
+                        # 这里不能 exclude_sids=[sid]：sid 是「源+歌名+歌手+专辑+格式」的哈希，
+                        # 排除它等于把这条记录本身也排除，解析只能退到别的版本（曾因此把
+                        # 265s 原版换成 359s 的另一轨）。真正下坏文件的场景走下面的 r=1 重试。
+                        item = await asyncio.to_thread(
+                            music.resolve, row["name"], row.get("singers", ""),
+                            want=int(row.get("duration") or 0))
+                    except Exception as err:
+                        print(f"[proxy] {sid} db resolve failed: {type(err).__name__}", flush=True)
+                        item = None
+                    if item and item.get("id"):
+                        return await _serve(item["id"], request, attachment, audiofx,
+                                            allow_redirect=allow_redirect, alias=None, resolved=True)
             raise HTTPException(410, "搜索结果已过期，请重新搜索")
     ext = rec["ext"]
     local = cache.path_for(sid, ext)
 
     if local.exists() and local.stat().st_size > 0:
-        cache.touch(local)
-        if config.CDN_BASE and not attachment:
-            return RedirectResponse(cache.cdn_url(sid, ext), status_code=302)
-        return _file_response(local, request, rec, attachment)
+        if not cache.looks_audio(local):
+            print(f"[proxy] {sid} 本地缓存不是音频，丢弃重下", flush=True)
+            local.unlink(missing_ok=True)
+            cache.sidecar_for(local).unlink(missing_ok=True)
+            local.with_name(local.name + ".part").unlink(missing_ok=True)
+        else:
+            if alias:
+                _write_alias(alias[0], alias[1], local)
+            cache.touch(local)
+            if allow_redirect and config.CDN_BASE and not attachment:
+                return RedirectResponse(cache.cdn_url(sid, ext, audiofx=audiofx), status_code=302)
+            return _file_response(local, request, rec, attachment)
 
     rng = request.headers.get("range", "")
     tmp_path = local.with_name(local.name + ".part")
@@ -485,7 +691,9 @@ async def _serve(sid: str, request: Request, attachment: bool, audiofx: bool = F
                 print(f"[proxy] {sid} commit part failed: {err}", flush=True)
                 part_have = 0
             else:
-                if config.CDN_BASE and not attachment:
+                if alias:
+                    _write_alias(alias[0], alias[1], local)
+                if allow_redirect and config.CDN_BASE and not attachment:
                     return RedirectResponse(cache.cdn_url(sid, ext, audiofx=audiofx), status_code=302)
                 return _file_response(local, request, rec, attachment)
     headers = {"User-Agent": config.UA, "Accept-Encoding": "identity"}
@@ -508,6 +716,22 @@ async def _serve(sid: str, request: Request, attachment: bool, audiofx: bool = F
         await resp.aclose()
         await client.aclose()
         if resp.status_code in (401, 403, 404, 410):
+            # 上游链接过期（kuwo token 几小时就失效）：用记录里的歌名直接重解析，
+            # 重定向到新 sid，客户端无感；只重试一次（带 r=1），避免来回打转。
+            fresh = None
+            if rec.get("name") and not attachment and request.query_params.get("r") != "1":
+                try:
+                    fresh = await asyncio.to_thread(
+                        music.resolve, rec["name"], rec.get("singers", ""),
+                        want=int(rec.get("duration") or 0), exclude_sids=[sid])
+                except Exception as err:
+                    print(f"[proxy] {sid} refresh resolve failed: {type(err).__name__}", flush=True)
+            if fresh and fresh.get("id") and fresh["id"] != sid:
+                target = f"/api/stream/{fresh['id']}?r=1"
+                if audiofx:
+                    target += "&audiofx=1"
+                print(f"[proxy] {sid} 链接过期 -> {fresh.get('source')} {fresh['id']}", flush=True)
+                return RedirectResponse(target, status_code=302)
             raise HTTPException(410, "上游链接已失效，请重新搜索")
         raise HTTPException(502, f"上游返回 {resp.status_code}: {body[:120]!r}")
 
@@ -535,8 +759,9 @@ async def _serve(sid: str, request: Request, attachment: bool, audiofx: bool = F
         first = await it.__anext__()
     except StopAsyncIteration:
         first = b""
-    # 从 .part 续传时拿到的首块是文件中部，不是文件头，别拿它验音频魔数
-    if first and not part_have and not _is_audio(first):
+    # 只有从文件头开始取时才验魔数：浏览器/上游的续传块是文件中段，首 4 字节本来就不是 fLaC/ID3
+    at_file_start = part_have == 0 and base == 0
+    if first and at_file_start and not _is_audio(first):
         await resp.aclose()
         await client.aclose()
         print(f"[proxy] {sid} rejected: not audio (first4={first[:4]!r})", flush=True)
@@ -633,6 +858,8 @@ async def _serve(sid: str, request: Request, attachment: bool, audiofx: bool = F
                 if ok:
                     cache.commit(tmp_path, local)
                     print(f"[cache] stored {local.name} ({state['written']}B)", flush=True)
+                    if alias:
+                        _write_alias(alias[0], alias[1], local)
                 elif claimed and state["written"] > 0 and total and int(total) > state["written"]:
                     # 客户端提前断开（浏览器只缓冲一部分）：保留已下载的部分，后台续传
                     keep_part = True
@@ -662,22 +889,78 @@ async def api_download(sid: str, request: Request, uid: int = Depends(require_ui
     return await _serve(sid, request, attachment=True)
 
 
+_origin_locks: dict[str, asyncio.Lock] = {}
+
+
+def _cdn_headers(response):
+    # 播放页开了音效时 <audio> 是 crossOrigin=anonymous，CDN 必须带 CORS 头，否则整首判成 Format error
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Expose-Headers"] = "Content-Length, Content-Range, Accept-Ranges"
+    return response
+
+
+async def _origin_fallback(sid: str, ext: str, request: Request):
+    """OSS/本地都没有时，用 DB 里的歌名重新解析音源，边下边回给 CDN，并写回旧 sid。"""
+    rec = music.get(sid) or cache.read_sidecar(sid)
+    meta = rec or db.song_by_sid(sid)
+    if not meta or not meta.get("name"):
+        raise HTTPException(404)
+    try:
+        item = await asyncio.to_thread(
+            music.resolve, meta["name"], meta.get("singers", ""),
+            want=int(meta.get("duration") or 0), exclude_sids=[sid])
+    except Exception as err:
+        print(f"[origin] {sid} resolve failed: {type(err).__name__}", flush=True)
+        item = None
+    if not item or not item.get("id"):
+        raise HTTPException(404)
+    new_sid = item["id"]
+    new_ext = (item.get("ext") or ext).lower()
+    # 扩展名一致、且时长和歌单记录对得上才写旧 sid 别名。
+    # 否则宁可下次再解析——写错的别名会一直盖住正确文件（find_local 按 sid 取第一个音频）。
+    want = int(meta.get("duration") or 0)
+    got = int(item.get("duration") or 0)
+    alias_ok = new_ext == ext.lower() and (not want or not got or abs(got - want) <= max(10, int(want * 0.06)))
+    alias = (sid, ext) if alias_ok else None
+    if not alias_ok:
+        print(f"[origin] {sid} 不写别名：want={want} got={got} ext={ext}->{new_ext}", flush=True)
+    print(f"[origin] {sid} -> {item.get('source')} {new_sid} alias={bool(alias)}", flush=True)
+    # 回源兜底要拿整首才能落缓存+写旧 sid 别名；把 Range 去掉，CDN 拿到 200 整首后会自己切片缓存
+    headers = [(k, v) for k, v in request.headers.items() if k.lower() != "range"]
+    full_request = Request({"type": "http", "method": "GET", "path": request.url.path,
+                            "headers": headers, "query_string": b""})
+    try:
+        response = await _serve(new_sid, full_request, attachment=False, audiofx=False,
+                                allow_redirect=False, alias=alias)
+    except HTTPException as err:
+        print(f"[origin] {sid} serve failed: {err.status_code}", flush=True)
+        raise HTTPException(404)
+    return _cdn_headers(response)
+
+
 @app.get("/audio-eq/{fname}")
 @app.get("/audio/{fname}")
 async def cdn_origin(fname: str, request: Request):
-    """CDN 回源专用：只服务已缓存的整文件，绝不去上游拉（避免回源超时/放大）。"""
+    """CDN 回源：本地/OSS 优先；OSS 缺失时按 sid 重新解析音源，边下边回并写回旧 sid。"""
     sid, _, ext = fname.partition(".")
     if not sid or ext.lower() not in MIME:
         raise HTTPException(404)
     local = cache.path_for(sid, ext)
     if not local.exists() or local.stat().st_size == 0:
         if not await asyncio.to_thread(cache.fetch_from_oss, sid, ext, local):
-            raise HTTPException(404, "not cached")
+            if not (request.url.path.startswith("/audio/") or request.url.path.startswith("/audio-eq/")):
+                raise HTTPException(404, "not cached")
+            lock = _origin_locks.setdefault(sid, asyncio.Lock())
+            async with lock:
+                # 等锁期间可能已被别的请求拉回来
+                if not local.exists() or local.stat().st_size == 0:
+                    if not await asyncio.to_thread(cache.fetch_from_oss, sid, ext, local):
+                        return await _origin_fallback(sid, ext, request)
+            if not local.exists():
+                raise HTTPException(404)
     cache.touch(local)
     response = _file_response(local, request, {"ext": ext, "singers": "", "name": sid, "id": sid}, False)
-    if request.url.path.startswith("/audio-eq/"):
-        response.headers["Access-Control-Allow-Origin"] = "*"
-    return response
+    return _cdn_headers(response)
 
 
 @app.get("/api/stats")
@@ -689,27 +972,48 @@ async def api_stats():
 async def api_warm(sid: str, uid: int = Depends(require_uid)):
     """手动预热：后台把整首拉完并缓存（前端正常播放不需要调，stream 自己会续传）。"""
     rec = music.get(sid) or cache.read_sidecar(sid)
-    if not rec:
-        found = cache.find_local(sid)
-        if found:
-            cache.upload_async(found[0].stem, found[1], found[0])
-            return {"ok": True, "cached": True}
-        raise HTTPException(410, "expired")
-    local = cache.path_for(sid, rec["ext"])
-    if local.exists():
-        cache.upload_async(sid, rec["ext"], local)
+    found = cache.find_local(sid)
+    if found:
+        cache.upload_async(found[0].stem, found[1], found[0])
         return {"ok": True, "cached": True}
+    if not rec:
+        # 服务端重启/链接过期：和 /api/stream 一样用 DB 歌名重新解析，别让预热 410
+        row = db.song_by_sid(sid)
+        if row and row.get("name"):
+            try:
+                item = await asyncio.to_thread(
+                    music.resolve, row["name"], row.get("singers", ""),
+                    want=int(row.get("duration") or 0), warm=True)   # 同 _serve：不要排除自身 sid
+            except Exception as err:
+                print(f"[warm] {sid} db resolve failed: {type(err).__name__}", flush=True)
+                item = None
+            if item and item.get("id"):
+                sid = item["id"]
+                # resolve 返回的是给前端的公开结构（不含 url）；预热要完整记录
+                rec = music.get(sid) or item
+                found = cache.find_local(sid)
+                if found:
+                    cache.upload_async(found[0].stem, found[1], found[0])
+                    return {"ok": True, "cached": True, "sid": sid}
+        if not rec:
+            raise HTTPException(410, "expired")
+    local = cache.path_for(sid, rec["ext"])
+    if local.exists() and cache.looks_audio(local):
+        cache.upload_async(sid, rec["ext"], local)
+        return {"ok": True, "cached": True, "sid": sid}
+    if not rec.get("url"):
+        raise HTTPException(410, "expired")
     headers = {"User-Agent": config.UA}
     headers.update({k: v for k, v in (rec.get("headers") or {}).items() if isinstance(v, str)})
     # 只有 sidecar 里的 size 是上游 content-length（可信）；内存记录的 size 是源元数据
-    cache.resume_async(sid, rec["url"], rec["ext"], headers,
-                       int(rec.get("size") or 0) if rec.get("_sidecar") else 0)
-    return {"ok": True, "cached": False}
+    cache.warm_async(sid, rec["url"], rec["ext"], headers,
+                     int(rec.get("size") or 0) if rec.get("_sidecar") else 0)
+    return {"ok": True, "cached": False, "sid": sid}
 
 
 def _static_version() -> str:
     h = hashlib.md5()
-    for name in ("app.js", "player-timing.js", "player-audio.js", "compat.js", "style.css"):
+    for name in ("app.js", "player-timing.js", "player-audio.js", "player-native.js", "compat.js", "style.css"):
         f = WEB_DIR / "static" / name
         if f.exists():
             h.update(f.read_bytes())
@@ -723,7 +1027,8 @@ STATIC_V = _static_version()
 async def index():
     html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
     base = config.CDN_STATIC_BASE or "/static"
-    return HTMLResponse(html.replace("__STATIC_BASE__", base).replace("__V__", STATIC_V))
+    return HTMLResponse(html.replace("__STATIC_BASE__", base).replace("__V__", STATIC_V),
+                        headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/favicon.ico")

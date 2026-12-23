@@ -7,9 +7,11 @@ KEY="${KEY:-$HOME/.ssh/id_rsa}"
 REMOTE_DIR=/opt/music-web
 
 echo "== 打包上传 =="
+# .env 不上传：服务器上的 .env 有 OSS/CDN 凭据，本地这份只用来跑开发环境，
+# 覆盖过去会把对象存储和 CDN 一起弄哑
 tar czf - \
   --exclude=.venv --exclude=.cache --exclude=__pycache__ --exclude=.git \
-  --exclude=.tmp --exclude='*.pyc' --exclude=.env.oss \
+  --exclude=.tmp --exclude='*.pyc' --exclude=.env --exclude=.env.oss \
   . | ssh -i "$KEY" -o StrictHostKeyChecking=no "$HOST" "mkdir -p $REMOTE_DIR && tar xzf - -C $REMOTE_DIR"
 
 echo "== 环境变量 =="

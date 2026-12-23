@@ -1,5 +1,6 @@
 """musicdl 搜索封装：多源并行、结果归一化、内存缓存。"""
 import hashlib
+import os
 import re
 import threading
 import time
@@ -36,6 +37,27 @@ _locks = {s: threading.Lock() for s in config.SOURCES}
 _store = {}          # sid -> record
 _store_lock = threading.Lock()
 _search_cache = {}   # keyword -> (ts, [sids])
+_src_lock = threading.Lock()
+_src_inflight = {}
+_src_last = {}
+_src_turn = 0
+
+
+def _pick_sources(all_sources, warm=False):
+    """按「当前并发少、最久没用」挑源：播放和预热都并发探测最多 3 个源。"""
+    global _src_turn
+    with _src_lock:
+        now = time.time()
+        ordered = sorted(all_sources, key=lambda s: (_src_inflight.get(s, 0), _src_last.get(s, 0)))
+        if ordered:
+            offset = _src_turn % len(ordered)
+            _src_turn += 1
+            ordered = ordered[offset:] + ordered[:offset]
+        take = 3
+        picked = ordered[:max(1, min(take, len(ordered)))]
+        for s in picked:
+            _src_last[s] = now
+    return picked
 
 MAX_STORE = 8000
 # 只保留可直接播放的格式；mgg/mflac/qmc/kwm 等是平台加密容器，浏览器播不了
@@ -175,7 +197,7 @@ def _search_one(src, keyword):
     return out
 
 
-def search(keyword, sources=None, limit=None):
+def search(keyword, sources=None, limit=None, timeout=None, early=None):
     keyword = (keyword or "").strip()
     if not keyword:
         return {"keyword": keyword, "items": [], "errors": {}, "elapsed": 0}
@@ -186,12 +208,15 @@ def search(keyword, sources=None, limit=None):
     pool = ThreadPoolExecutor(max_workers=max(1, len(sources)))
     futs = {pool.submit(_search_one, s, keyword): s for s in sources}
     try:
-        for fut in as_completed(futs, timeout=config.SEARCH_TIMEOUT):
+        for fut in as_completed(futs, timeout=timeout or config.SEARCH_TIMEOUT):
             src = futs[fut]
             try:
                 results.extend(fut.result()[:limit])
             except Exception as err:
                 errors[src] = f"{type(err).__name__}: {err}"
+            # 凑够条数就走，不等慢源（MCP 搜索用，网页搜索仍等全部）
+            if early and len(results) >= early:
+                break
     except Exception:
         for fut, src in futs.items():
             if not fut.done():
@@ -234,13 +259,19 @@ def _fast_search(src, keyword):
     c = _fast_client(src)
     if c is None:
         return []
-    lock = _fast_locks.setdefault(src, threading.Lock())
-    with lock:
-        try:
-            raw = c.search(keyword=keyword, num_threadings=3)
-        except Exception as err:
-            print(f"[fast] {src} failed: {type(err).__name__}: {err}", flush=True)
-            return []
+    with _src_lock:
+        _src_inflight[src] = _src_inflight.get(src, 0) + 1
+    try:
+        lock = _fast_locks.setdefault(src, threading.Lock())
+        with lock:
+            try:
+                raw = c.search(keyword=keyword, num_threadings=3)
+            except Exception as err:
+                print(f"[fast] {src} failed: {type(err).__name__}: {err}", flush=True)
+                return []
+    finally:
+        with _src_lock:
+            _src_inflight[src] = max(0, _src_inflight.get(src, 1) - 1)
     out = []
     for info in raw or []:
         try:
@@ -261,6 +292,42 @@ _FMT_RANK = {"flac": 4, "alac": 4, "wav": 4, "ape": 4, "m4a": 3, "aac": 2, "ogg"
 def _quality_rank(rec) -> int:
     fmt = _FMT_RANK.get((rec.get("ext") or "").lower(), 0)
     return fmt * 1000 + min(int(rec.get("bitrate") or 0), 999)
+
+
+# 版本干扰词：伴奏/纯音乐/翻唱/串烧这类一旦命中，基本不是用户要的那一轨
+_VERSION_MARK = re.compile(
+    r"伴奏|伴唱|卡拉ok|karaoke|カラオケ|off\s*vocal|纯音乐|纯伴奏|演奏版?|钢琴版|吉他版|"
+    r"翻唱|cover|串烧|medley|联唱|改编|抖音|dj\s*版|片段|铃声|试听版?|消音", re.I)
+_SINGLE_TITLE_MARK = re.compile(r"\+|串烧|medley|联唱", re.I)
+
+
+def _artist_tokens(s):
+    """歌手串按 / & 、；, ; 切开，逐个人比；「励阳 / 徐君」和「励阳&徐君」算同一个人。"""
+    return {t for t in (_norm(x) for x in re.split(r"[/&、,;；+＋]", s or "")) if t}
+
+
+def _artist_hit(singers, cand_singers):
+    a, b = _artist_tokens(singers), _artist_tokens(cand_singers)
+    if not a:
+        return False
+    if a & b:
+        return True
+    # 有人把「周杰伦」写成「周杰伦 (Jay Chou)」这类，保留一次整串包含
+    return bool(_norm(singers)) and _norm(singers) in _norm(cand_singers)
+
+
+def _suspicious(rec, target):
+    """候选是不是「同一首歌的另一个版本」（伴奏/翻唱/串烧）。
+
+    目标标题本身就带这些词时（用户收藏的就是伴奏）放行，否则一律不要。
+    """
+    hay = f"{rec.get('name') or ''} {rec.get('album') or ''}"
+    if _VERSION_MARK.search(hay) and not _VERSION_MARK.search(target):
+        return True
+    name = rec.get("name") or ""
+    if _SINGLE_TITLE_MARK.search(name) and not _SINGLE_TITLE_MARK.search(target):
+        return True
+    return False
 
 
 def rank_candidates(cands, want=0, cached_ids=()):
@@ -335,7 +402,131 @@ def _verify_first(cands, dead=None):
     return None
 
 
-def resolve(name, singers, deadline=9.0, grace=1.2, exclude=(), want=0, exclude_sids=()):
+_ne_search_cache = {}
+_ne_lyric_cache = {}
+_NE_TTL = 180.0
+
+
+def _ne_candidates(name, singers, limit=6):
+    key = ((name or "").strip().lower(), (singers or "").strip().lower(), int(limit))
+    now = time.time()
+    hit = _ne_search_cache.get(key)
+    if hit and now - hit[0] < _NE_TTL:
+        return hit[1]
+    from . import netease_direct
+    infos = netease_direct.candidates(name, singers, limit=limit)
+    if len(_ne_search_cache) > 500:
+        _ne_search_cache.clear()
+    _ne_search_cache[key] = (now, infos)
+    return infos
+
+
+def _ne_lyric(song_id):
+    if not song_id:
+        return ""
+    now = time.time()
+    hit = _ne_lyric_cache.get(song_id)
+    if hit and now - hit[0] < _NE_TTL * 3:
+        return hit[1]
+    from . import netease_direct
+    ly = netease_direct.lyric(song_id) or ""
+    if len(_ne_lyric_cache) > 800:
+        _ne_lyric_cache.clear()
+    _ne_lyric_cache[song_id] = (now, ly)
+    return ly
+
+
+_lyric_probe = {}
+_lyric_probe_lock = threading.Lock()
+
+
+def _song_has_lyrics(name, singers, want=0) -> bool:
+    """这首歌本身有没有词（用网易云判定）。
+
+    只用来区分「候选被换成了伴奏」和「本来就是纯音乐/OST」：
+    没有这一步，伴奏的标题往往干干净净，靠关键词永远认不出来。
+    """
+    key = (name, (singers or "").strip())
+    with _lyric_probe_lock:
+        if key in _lyric_probe:
+            return _lyric_probe[key]
+    ok = False
+    try:
+        for info in _ne_candidates(name, singers, limit=4):
+            dur = int(info.get("duration_s") or 0)
+            if want and dur and abs(dur - int(want)) > max(10, int(int(want) * 0.06)):
+                continue
+            if len((_ne_lyric(info.get("netease_id")) or "").strip()) > 80:
+                ok = True
+                break
+    except Exception as err:
+        print(f"[lyric-probe] {name} 失败: {type(err).__name__}: {err}", flush=True)
+    with _lyric_probe_lock:
+        if len(_lyric_probe) > 4000:
+            _lyric_probe.clear()
+        _lyric_probe[key] = ok
+    return ok
+
+
+def _match_score(target_name, singers, rec, want=0):
+    """候选打分：标题 2 分 + 歌手 2 分；不相关或明显是片段时返回 None。
+
+    两个入口（三源解析、网易云兜底）都用它，否则兜底那条会把翻唱当正版。
+    """
+    target, n = _norm(target_name), _norm(rec.get("name"))
+    if not target or not n or _suspicious(rec, target_name):
+        return None
+    d = int(rec.get("duration") or 0)
+    if want and d and d < int(want) * 0.5:
+        return None
+    hit = _artist_hit(singers, rec.get("singers") or "")
+    if n == target:
+        return 2 + (2 if hit else (-2 if singers else 0))
+    if (n in target or target in n) and hit:
+        return 2
+    return None
+
+
+def _try_vocal(rec, name, singers, want, exclude_sids):
+    """主源结果不够好时问一次网易云，谁更像用谁。
+
+    「不够好」有三种：歌手/标题只沾边（score<4）、时长差太远、或者干脆没歌词
+    （这首本该有词）。第三种是伴奏最隐蔽的形态——标题干净得像原版。
+    """
+    score = _match_score(name, singers, rec, want) or 0
+    lyric = len((rec.get("lyric") or "").strip())
+    close = _close_enough(rec, want)
+    if score >= 4 and close and lyric >= 40:
+        return None
+    needs = score < 4 or not close
+    if not needs and want and lyric < 40:
+        needs = _song_has_lyrics(name, singers, want)
+    if not needs:
+        return None
+    alt = _resolve_netease(name, singers, want, exclude_sids=tuple(exclude_sids) + (rec["id"],))
+    if not alt:
+        return None
+    a_score = _match_score(name, singers, {"name": alt.get("name"), "singers": alt.get("singers"),
+                                           "duration": alt.get("duration")}, want) or 0
+    a_close = _close_enough({"duration": alt.get("duration")}, want)
+    a_lyric = len((alt.get("lyric") or "").strip())
+    if a_score >= 4 and a_close and (a_score > score or not close or (lyric < 40 <= a_lyric)):
+        print(f"[resolve] {name} 主源不够像（score={score} {rec.get('duration')}s 词{lyric}）"
+              f" → 网易云 {alt.get('name')[:14]} {alt.get('duration')}s 词{a_lyric}", flush=True)
+        return alt
+    return None
+
+
+def _close_enough(rec, want) -> bool:
+    """时长和歌单记录对得上（±8s 或 4%）才算「同一轨」，否则只是候选。"""
+    if not want:
+        return True
+    d = int(rec.get("duration") or 0)
+    return bool(d) and abs(d - int(want)) <= max(8, int(int(want) * 0.04))
+
+
+def _resolve_once(name, singers, deadline=9.0, grace=1.2, exclude=(), want=0, exclude_sids=(), warm=False,
+                  only_sources=None, match=None, prefer_cache=True):
     """歌单条目（只有名字+歌手）→ 能播的结果。
 
     三个源并行抢答；命中后先用 4KB 头校验，不可播就换下一个候选。
@@ -348,13 +539,17 @@ def resolve(name, singers, deadline=9.0, grace=1.2, exclude=(), want=0, exclude_
     if not name:
         return None
     keyword = f"{name} {singers}".strip()
-    target = _norm(name)
-    artist = _norm(singers)
+    # 退化关键词会丢掉歌手，但「像不像这首歌」仍要按原始歌名/歌手判，
+    # 否则第二遍搜索会把别人的同名歌放进来。
+    mname, msingers = match or (name, singers)
     want = int(want or 0)
     banned = set(str(x) for x in (exclude_sids or ()))
     t0 = time.time()
 
-    sources = [x for x in ("bodian", "kuwo", "migu", "qq") if x not in set(exclude or ())] or ["bodian", "kuwo", "qq"]
+    all_sources = ([x for x in (only_sources or ("bodian", "kuwo", "migu", "qq"))
+                    if x not in set(exclude or ())] or ["bodian", "kuwo", "qq"])
+    sources = _pick_sources(all_sources, warm=warm)
+    remaining = [s for s in all_sources if s not in sources]
     q = _queue.Queue()
     pool = ThreadPoolExecutor(max_workers=len(sources))
     for src in sources:
@@ -362,16 +557,21 @@ def resolve(name, singers, deadline=9.0, grace=1.2, exclude=(), want=0, exclude_
         fut.add_done_callback(lambda f, s=src: q.put((s, f)))
 
     def _cached_ids():
+        # 重新匹配（prefer_cache=False）时不能偏向已缓存的候选，
+        # 否则刷一遍数据还是会选回旧的那一条。
+        if not prefer_cache:
+            return set()
         return {rec["id"] for _, rec in cands if cache.find_local(rec["id"])}
 
     cands = []          # [(score, rec)]，每轮都会重新排序
+    pending = len(sources)   # 还有几个源没回话（预热时要等齐）
     seen = set()
     dead = set()
     first_reply = 0.0
     try:
         while True:
             left = deadline - (time.time() - t0)
-            if cands and first_reply:
+            if cands and first_reply and not warm:
                 left = min(left, grace - (time.time() - first_reply))
             if left <= 0:
                 break
@@ -379,6 +579,7 @@ def resolve(name, singers, deadline=9.0, grace=1.2, exclude=(), want=0, exclude_
                 _, fut = q.get(timeout=left)
             except _queue.Empty:
                 break
+            pending -= 1
             try:
                 items = fut.result()
             except Exception:
@@ -386,34 +587,66 @@ def resolve(name, singers, deadline=9.0, grace=1.2, exclude=(), want=0, exclude_
             if items and not first_reply:
                 first_reply = time.time()
             for it in items:
-                n, a = _norm(it["name"]), _norm(it["singers"])
-                if n == target:
-                    score = 3 if (artist and artist in a) else 2
-                elif n and (n in target or target in n):
-                    score = 1 if (artist and artist in a) else 0
-                else:
+                # 标题和歌手各 2 分：精确标题但歌手不对（翻唱）只有 0 分，
+                # 会输给「歌手对、标题多几个字」的正版（如 伍佰 的 Live 版）。
+                score = _match_score(mname, msingers, it, want)
+                if score is None:
                     continue
                 if it["id"] in seen or it["id"] in banned:
                     continue
                 seen.add(it["id"])
                 cands.append((score, it))
             cands[:] = rank_candidates(cands, want, _cached_ids())
-            # 有精确命中就立刻验，验不过继续等别的源
-            if cands and cands[0][0] == 3:
-                rec = _verify_first([c for c in cands if c[0] == 3], dead)
+            # 有精确命中就立刻验；但时长对不上时先别急，等别的源给出更像的那一轨
+            if not warm and cands and cands[0][0] >= 4 and _close_enough(cands[0][1], want):
+                rec = _verify_first([c for c in cands if c[0] >= 4], dead)
                 if rec:
+                    alt = _try_vocal(rec, mname, msingers, want, exclude_sids)
+                    if alt:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        return alt
                     print(f"[resolve] {name} -> {rec['source']} 精确且可播 {time.time()-t0:.1f}s"
                           f" dur={rec.get('duration')} want={want}", flush=True)
                     pool.shutdown(wait=False, cancel_futures=True)
                     _remember(rec)
                     return public(rec, include_lyric=True)
+            if pending <= 0:
+                break        # 所有源都回过话了（预热攒够就挑最好的）
+            if warm and pending <= 1 and cands and cands[0][0] >= 4 and _close_enough(cands[0][1], want)                     and len((cands[0][1].get("lyric") or "").strip()) >= 40:
+                break        # 已经有一条完美命中，只剩一个慢源时不再等
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
     cands[:] = rank_candidates(cands, want, _cached_ids())
+    close = [c for c in cands if _close_enough(c[1], want)]
+    rec = _verify_first(close, dead) if close else None
+    if rec:
+        alt = _try_vocal(rec, mname, msingers, want, exclude_sids)
+        if alt:
+            return alt
+        print(f"[resolve] {name} -> {rec['source']} 可播命中 {time.time()-t0:.1f}s", flush=True)
+        _remember(rec)
+        return public(rec, include_lyric=True)
+    # 剩下的都给不出「时长对得上」的版本：再问没出过手的源，别直接拿别的版本凑合
+    if remaining and not only_sources:
+        left = deadline - (time.time() - t0)
+        if left > 0.5:
+            alt = _resolve_once(name, singers, min(4.5, left), grace, exclude, want, exclude_sids,
+                                warm=warm, only_sources=remaining, match=match, prefer_cache=prefer_cache)
+            if alt:
+                return alt
     rec = _verify_first(cands, dead)
     if rec:
-        print(f"[resolve] {name} -> {rec['source']} 可播命中 {time.time()-t0:.1f}s", flush=True)
+        alt = _try_vocal(rec, mname, msingers, want, exclude_sids)
+        if alt:
+            return alt
+        # 歌手明显不是同一个人、时长又对不上：宁可让客户端换源，也别放另一首歌
+        if want and not _close_enough(rec, want) and (_match_score(mname, msingers, rec, want) or 0) <= 0:
+            print(f"[resolve] {name} 只有别人唱的版本({rec.get('singers')} {rec.get('duration')}s)，不播",
+                  flush=True)
+            return None
+        print(f"[resolve] {name} -> {rec['source']} 时长不符兜底 {rec.get('duration')}/{want} "
+              f"{time.time()-t0:.1f}s", flush=True)
         _remember(rec)
         return public(rec, include_lyric=True)
     # 全都校验不过也别直接判死：回退最好的候选，播放端还能换源重试
@@ -422,5 +655,146 @@ def resolve(name, singers, deadline=9.0, grace=1.2, exclude=(), want=0, exclude_
         print(f"[resolve] {name} -> {rec['source']} 无校验通过，回退候选 {time.time()-t0:.1f}s", flush=True)
         _remember(rec)
         return public(rec, include_lyric=True)
+    # 负载均衡只让部分源先抢答；没结果再用剩下的源补一次，避免为了省并发漏掉只在冷门源上的歌
+    if remaining and not only_sources:
+        left = deadline - (time.time() - t0)
+        if left > 0.5:
+            return _resolve_once(name, singers, min(3.0, left), grace, exclude, want, exclude_sids,
+                                 warm=warm, only_sources=remaining, match=match, prefer_cache=prefer_cache)
     print(f"[resolve] {name} -> 没有结果 {time.time()-t0:.1f}s", flush=True)
     return None
+
+def _clean_title(title):
+    """标题里的版本说明会干扰搜索：去掉括号补充和 feat. 后缀。"""
+    t = (title or "").strip()
+    t = re.sub(r"[\(（\[【].*?[\)）\]】]", " ", t)
+    t = re.split(r"\s+(?:feat\.?|ft\.?)\s+", t, flags=re.I)[0]
+    # 结尾的「- Live / - Remastered / 现场版」也是版本说明
+    t = re.sub(r"\s*-\s*(?:live|remaster(?:ed)?|demo|acoustic|instrumental|karaoke|"
+               r"off\s*vocal|现场版?|伴奏|纯音乐).*$", "", t, flags=re.I)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t or (title or "").strip()
+
+
+def _fallback_queries(name, singers):
+    """第一次搜不到时的退化关键词：先丢歌手，再去掉标题里的版本说明。"""
+    base = (name or "").strip()
+    singer = (singers or "").strip()
+    clean = _clean_title(base)
+    out = []
+    if singer:
+        out.append((base, ""))
+    if clean and _norm(clean) != _norm(base):
+        out.append((clean, singer))
+        if singer:
+            out.append((clean, ""))
+    return out
+
+
+_resolve_lock = threading.Lock()
+_resolve_cache = {}
+_resolve_inflight = {}
+
+
+def _copy_item(item):
+    return dict(item) if item else None
+
+
+def resolve(name, singers, deadline=9.0, grace=1.2, exclude=(), want=0, exclude_sids=(), warm=False,
+            prefer_cache=True):
+    """先按「歌名 + 歌手」搜；搜不到再用退化关键词重试，别让导入歌单里的脏歌手字段直接判死。
+
+    同一个歌名在歌单里被点开/预热多次时，只让第一个请求真正打源，其余等它的结果；
+    否则 1,000 个客户端同时点同一首会把源打到限流，后到的请求全部超时。
+    """
+    if warm:
+        # 后台预热不走「谁的答案先到用谁」：宽限到 12 秒，等齐几个源再挑匹配度最高的
+        deadline, grace = max(deadline, 8.0), max(grace, 4.0)
+    key = ((name or "").strip().lower(), (singers or "").strip().lower(), int(want or 0),
+           tuple(exclude or ()), tuple(exclude_sids or ()))
+    now = time.time()
+    with _resolve_lock:
+        hit = _resolve_cache.get(key)
+        if hit:
+            ttl = 300 if hit[1] else 3
+            if now - hit[0] < ttl:
+                return _copy_item(hit[1])
+        event = _resolve_inflight.get(key)
+        owner = event is None
+        if owner:
+            event = threading.Event()
+            _resolve_inflight[key] = event
+    if not owner:
+        event.wait(timeout=max(1.0, deadline))
+        with _resolve_lock:
+            hit = _resolve_cache.get(key)
+            return _copy_item(hit[1]) if hit else None
+    try:
+        item = _resolve_impl(name, singers, deadline, grace, exclude, want, exclude_sids, warm=warm,
+                             prefer_cache=prefer_cache)
+        with _resolve_lock:
+            _resolve_cache[key] = (time.time(), item)
+            if len(_resolve_cache) > 1000:
+                oldest = min(_resolve_cache, key=lambda k: _resolve_cache[k][0])
+                _resolve_cache.pop(oldest, None)
+        return _copy_item(item)
+    finally:
+        with _resolve_lock:
+            _resolve_inflight.pop(key, None)
+        event.set()
+
+
+def _resolve_netease(name, singers, want=0, exclude_sids=()):
+    """前三源全失败才走这里：网易云直连兜底。
+
+    不进 `_pick_sources` 轮转，避免它抢走正常解析、也避免匿名搜索返回的翻唱
+    顶掉正规音源的正确版本。NETEASE_FALLBACK=0 可整体关掉。
+    """
+    if os.environ.get("NETEASE_FALLBACK", "1") == "0":
+        return None
+    try:
+        infos = _ne_candidates(name, singers)
+    except Exception as err:
+        print(f"[netease] 兜底搜索失败: {type(err).__name__}: {err}", flush=True)
+        return None
+    cands, ne_ids = [], {}
+    for info in infos:
+        rec = _normalize("netease", info)
+        if not rec or rec["id"] in exclude_sids:
+            continue
+        score = _match_score(name, singers, rec, want)
+        if score is None:
+            continue
+        cands.append((score, rec))
+        ne_ids[rec["id"]] = info.get("netease_id")
+    if not cands:
+        return None
+    cands[:] = rank_candidates(cands, want, ())
+    rec = _verify_first(cands)
+    if not rec:
+        print(f"[netease] {name} 兜底候选都不可播", flush=True)
+        return None
+    if not rec.get("lyric"):
+        try:
+            rec["lyric"] = _ne_lyric(ne_ids.get(rec["id"])) or ""
+        except Exception:
+            pass
+    _remember(rec)
+    print(f"[resolve] {name} -> netease 兜底命中 {rec['name'][:16]} {time.time()-rec['ts']:.1f}s", flush=True)
+    return public(rec, include_lyric=True)
+
+
+def _resolve_impl(name, singers, deadline=9.0, grace=1.2, exclude=(), want=0, exclude_sids=(), warm=False,
+                  prefer_cache=True):
+    item = _resolve_once(name, singers, deadline, grace, exclude, want, exclude_sids, warm=warm,
+                         prefer_cache=prefer_cache)
+    if item:
+        return item
+    for alt_name, alt_singers in _fallback_queries(name, singers):
+        print(f"[resolve] {name} 换关键词重试: {alt_name!r} {alt_singers!r}", flush=True)
+        item = _resolve_once(alt_name, alt_singers, min(deadline, 5.0), grace,
+                             exclude, want, exclude_sids, warm=warm, match=(name, singers),
+                             prefer_cache=prefer_cache)
+        if item:
+            return item
+    return _resolve_netease(name, singers, want, exclude_sids)

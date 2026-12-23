@@ -1,6 +1,9 @@
 'use strict';
 const $ = (s) => document.querySelector(s);
-const audio = $('#audio');
+// App 内用原生播放器：MediaPlayer 有真正的 error 回调，也不经过 WebView 对拦截响应的
+// Range 二次 seek；浏览器里没有 MusicHost，仍然用 <audio>。
+const NATIVE_PLAYER = !!(window.MusicHost && window.MusicHost.playerLoad && window.musicCreateNativePlayer);
+const audio = NATIVE_PLAYER ? window.musicCreateNativePlayer() : $('#audio');
 const AUDIO_PREFS_KEY = 'maudiofx';
 function readAudioPrefs() {
   try {
@@ -11,9 +14,12 @@ function readAudioPrefs() {
   } catch (e) { return { r128: false, profile: null }; }
 }
 const audioPrefs = readAudioPrefs();
-const audioFx = window.musicAudioFx ? window.musicAudioFx.createAudioGraph(audio) : null;
+const audioFx = (!NATIVE_PLAYER && window.musicAudioFx) ? window.musicAudioFx.createAudioGraph(audio) : null;
 let r128RequestToken = 0;
 let r128Timer = 0;
+// 本会话已测好的响度数据：切歌时直接生效，避免「先原音量、几秒后突然变小」
+const r128Metrics = new Map();
+const R128_APPLY_WINDOW_SECONDS = 3;
 let profileSearchTimer = 0;
 let profileSearchToken = 0;
 function audioStreamUrl(sid, cacheBust = false) {
@@ -29,6 +35,7 @@ const state = {
   batch: false, sel: new Set(), tab: 'home', plView: 'grid', likesSongs: [],
   stayOnSearch: false, lyrics: [], lyricIdx: -2, lyricSid: '', playerView: 'lyrics',
   origin: 0,   // 当前队列来自哪个歌单（0 = 搜索结果/临时列表），刷新恢复用
+  shuf: { seed: 0, order: [], pos: -1 },   // 随机播放的一整轮伪随机顺序
 };
 
 const normKey = (t, a) => ((t || '') + (a || '')).replace(/[^\w一-鿿]/g, '').toLowerCase();
@@ -66,6 +73,48 @@ async function api(url, opts = {}) {
     throw err;
   }
   return data;
+}
+
+/* ---------------- 设备凭据：卸载重装 / 清 cookie 后免登录 ---------------- */
+// App 用 ANDROID_ID（卸载重装不变，且按签名派生，别的应用读不到）；
+// 浏览器没有这种标识，登录时服务端下发一个长期 token，存在 localStorage。
+const DEVICE_TOKEN_KEY = 'mdevice';
+function nativeDeviceKey() {
+  try { return (window.MusicHost && MusicHost.deviceKey) ? String(MusicHost.deviceKey() || '') : ''; }
+  catch (e) { return ''; }
+}
+function storedDeviceToken() {
+  try { return localStorage.getItem(DEVICE_TOKEN_KEY) || ''; } catch (e) { return ''; }
+}
+function saveDeviceToken(t) {
+  try { if (t) localStorage.setItem(DEVICE_TOKEN_KEY, t); } catch (e) { /* 隐私模式 */ }
+}
+function clearDeviceToken() {
+  try { localStorage.removeItem(DEVICE_TOKEN_KEY); } catch (e) { /* ignore */ }
+}
+async function deviceLogin() {
+  const key = nativeDeviceKey();
+  const token = storedDeviceToken();
+  if (!key && !token) return false;
+  // 必须有超时：车机断网时 fetch 会挂很久，而 boot() 之前是 await 它的，首屏会一直卡着
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = ctl ? setTimeout(() => { try { ctl.abort(); } catch (e) { /* ignore */ } }, 4000) : 0;
+  try {
+    const r = await fetch('/api/device-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_key: key, device_token: token }),
+      signal: ctl ? ctl.signal : undefined,
+    });
+    if (!r.ok) return false;
+    const d = await r.json().catch(() => ({}));
+    if (d.device_token) saveDeviceToken(d.device_token);
+    return true;
+  } catch (e) {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /* ---------------- 登录 ---------------- */
@@ -109,10 +158,11 @@ $('#loginform').onsubmit = async (e) => {
     const r = await fetch(authMode === 'register' ? '/api/register' : '/api/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ phone, password }),
+      body: JSON.stringify({ phone, password, device_key: nativeDeviceKey(), device_token: storedDeviceToken() }),
     });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(d.error || (authMode === 'register' ? '注册失败' : '登录失败'));
+    if (d.device_token) saveDeviceToken(d.device_token);
     $('#password').value = '';
     $('#password2').value = '';
     if (authMode === 'register') toast('注册成功，已登录');
@@ -124,16 +174,37 @@ $('#loginform').onsubmit = async (e) => {
   }
 };
 
+async function doLogout() {
+  // 必须先解绑本机，否则下次启动又被设备凭据自动登回去，用户退不出去
+  const key = nativeDeviceKey();
+  const token = storedDeviceToken();
+  clearDeviceToken();
+  try {
+    await fetch('/api/logout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_key: key, device_token: token }),
+    });
+  } catch (e) { /* 网络失败也保持本地已清 */ }
+}
+
 $('#logout').onclick = async () => {
-  await fetch('/api/logout', { method: 'POST' });
+  await doLogout();
   location.reload();
 };
 
 /* ---------------- 启动 ---------------- */
 async function boot() {
+  // 设备凭据和 /api/me 并行，别让 deviceLogin 卡在首屏前面：
+  // 车机断网/服务端慢时会白屏等很久，而它本来只是“顺手换一次 cookie”。
+  const device = deviceLogin();
   try {
     enterApp(await api('/api/me'));
+    return;
   } catch (e) { /* 401 已在 api() 里弹登录 */ }
+  if (await device) {
+    try { enterApp(await api('/api/me')); } catch (e) { /* 换不到就留在登录页 */ }
+  }
 }
 
 async function enterApp(me) {
@@ -340,13 +411,18 @@ function closeAudioFxModal() {
   $('#audiofxModal').setAttribute('aria-hidden', 'true');
 }
 
-$('#audiofxOpen').onclick = openAudioFxModal;
-$('#audiofxClose').onclick = closeAudioFxModal;
-$('#audiofxModal').onclick = (e) => { if (e.target.id === 'audiofxModal') closeAudioFxModal(); };
+// HTML 与 app.js 版本可能不同步（例如 CDN 上还挂着旧 index.html）；缺弹窗 DOM 时不要拖垮整页脚本
+const audioFxOpenBtn = $('#audiofxOpen');
+if (audioFxOpenBtn && !audioFx) audioFxOpenBtn.hidden = true;   // App 内走原生播放，没有 Web Audio 图
+if (audioFxOpenBtn) {
+  audioFxOpenBtn.onclick = openAudioFxModal;
+  $('#audiofxClose').onclick = closeAudioFxModal;
+  $('#audiofxModal').onclick = (e) => { if (e.target.id === 'audiofxModal') closeAudioFxModal(); };
 
-document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && $('#audiofxModal').classList.contains('show')) closeAudioFxModal();
-});
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && $('#audiofxModal').classList.contains('show')) closeAudioFxModal();
+  });
+}
 
 function renderAutoEqResults(items) {
   const box = $('#autoeqResults');
@@ -439,7 +515,20 @@ $('#autoeqClear').onclick = () => {
 
 function requestNextAudioMetrics(sid) {
   if (!audioPrefs.r128 || !sid) return;
-  api(`/api/audio-metrics/${encodeURIComponent(sid)}`, { method: 'POST' }).catch(() => {});
+  api(`/api/audio-metrics/${encodeURIComponent(sid)}`, { method: 'POST' })
+    .then((result) => { if (result && result.status === 'ready') r128Metrics.set(sid, result); })
+    .catch(() => {});
+}
+
+// 播到一半才测出响度时不改当前音量（那会是「突然变小」），记下来下一首生效
+function applyR128(track, result, atStart = false) {
+  if (state.queue[state.idx] !== track) return;
+  if (!atStart && !audio.paused && audio.currentTime > R128_APPLY_WINDOW_SECONDS) {
+    audioFxStatus(`R128 已测好（${Number(result.gain_db).toFixed(1)} dB），下一首生效`);
+    return;
+  }
+  const gain = audioFx.applyNormalization(result);
+  audioFxStatus(`R128 已应用 · ${gain.toFixed(1)} dB`);
 }
 
 function startR128Analysis(track) {
@@ -449,6 +538,11 @@ function startR128Analysis(track) {
     (audioFx && audioFx.applyNormalization(null));
     return;
   }
+  const known = r128Metrics.get(track.sid);
+  if (known) {                       // 同一首重播 / 提前测过：一开声就是正确音量
+    applyR128(track, known, true);
+    return;
+  }
   audioFx.applyNormalization(null);
   const poll = async () => {
     if (token !== r128RequestToken || state.queue[state.idx] !== track || !audioPrefs.r128) return;
@@ -456,8 +550,8 @@ function startR128Analysis(track) {
       const result = await api(`/api/audio-metrics/${encodeURIComponent(track.sid)}`, { method: 'POST' });
       if (token !== r128RequestToken || state.queue[state.idx] !== track) return;
       if (result.status === 'ready') {
-        const gain = audioFx.applyNormalization(result);
-        audioFxStatus(`R128 已应用 · ${gain.toFixed(1)} dB`);
+        r128Metrics.set(track.sid, result);
+        applyR128(track, result);
       } else if (result.status === 'pending' || result.status === 'busy') {
         audioFxStatus(result.status === 'busy' ? 'R128 分析队列繁忙' : 'R128 正在分析此曲');
         r128Timer = setTimeout(poll, result.status === 'busy' ? 10000 : 5000);
@@ -487,7 +581,7 @@ $('#r128Enabled').onchange = () => {
   } else {
     audioFxStatus('播放时会自动测量并均衡音量');
   }
-  requestNextAudioMetrics((state.queue[state.idx + 1] || {}).sid);
+  requestNextAudioMetrics((state.queue[upcomingIndex()] || {}).sid);
 };
 
 /* ---------------- 搜索 ---------------- */
@@ -641,7 +735,7 @@ $('#results').addEventListener('click', async (e) => {
 
   if (act === 'dl') return;
   if (act === 'like') { toggleLike(item, btn); return; }
-  if (act === 'add') { openAddMenu(btn, item); return; }
+  if (act === 'add') { openAddMenu(btn, item, { fromPid: kind === 'p' ? state.plid : 0 }); return; }
   if (act === 'del' && kind === 'p') {
     await api(`/api/playlists/${state.plid}/songs/${item.id}`, { method: 'DELETE' });
     await openPlaylist(state.plid);
@@ -652,36 +746,75 @@ $('#results').addEventListener('click', async (e) => {
   playListItems(state.psongs, idx, 'p', state.plid);
 });
 
-function openAddMenu(anchor, items) {
+function openAddMenu(anchor, items, opts) {
   const list = Array.isArray(items) ? items : [items];
+  const fromPid = (opts && opts.fromPid) || 0;
   const m = $('#menu');
   const r = anchor.getBoundingClientRect();
-  m.innerHTML = '<div class="hint">加入歌单</div>' + state.playlists.map((p) =>
-    `<button data-add="${p.id}">${esc(p.name)}</button>`).join('');
+  m.innerHTML = '<div class="hint">加入歌单（可多选后一起加）</div>' + state.playlists.map((p) => {
+    const cur = fromPid && Number(p.id) === Number(fromPid);
+    return `<button data-add="${p.id}"${cur ? ' disabled' : ''}>${esc(p.name)} · ${p.count || 0}</button>`;
+  }).join('') + '<button data-new="1" class="newpl">＋ 新建歌单并加入</button>';
   m.hidden = false;
-  m.style.left = Math.min(r.left, window.innerWidth - 190) + 'px';
+  m.style.left = Math.min(r.left, window.innerWidth - 210) + 'px';
   m.style.top = (r.bottom + 6) + 'px';
+  m.style.maxHeight = '';
+  m.style.overflowY = '';
+  // 批量栏在屏幕底部时，往下弹会跑到视口外：放不下就翻到上面，再不行就限高滚动
+  const box = m.getBoundingClientRect();
+  const overflow = box.bottom - window.innerHeight + 8;
+  if (overflow > 0) {
+    const upTop = r.top - box.height - 6;
+    if (upTop >= 8) m.style.top = upTop + 'px';
+    else {
+      m.style.maxHeight = (window.innerHeight - 16) + 'px';
+      m.style.overflowY = 'auto';
+      m.style.top = '8px';
+    }
+  }
   m.onclick = async (ev) => {
+    const nb = ev.target.closest('[data-new]');
     const b = ev.target.closest('[data-add]');
-    if (!b) return;
+    if (!nb && !b) return;
     m.hidden = true;
     try {
-      const d = await api(`/api/playlists/${b.dataset.add}/add`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          items: list.map((x) => ({
-            sid: x.id || x.sid, name: x.name, singers: x.singers, album: x.album,
-            cover: x.cover, duration: x.duration, ext: x.ext,
-          })),
-        }),
-      });
-      toast(d.added ? `已加入 ${d.added} 首` : '歌单里已经有这些歌');
+      let dest = b ? b.dataset.add : 0;
+      if (nb) {
+        const name = `新歌单 ${state.playlists.length + 1}`;
+        const np = await api('/api/playlists', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name }),
+        });
+        dest = np.id;
+      }
+      const d = fromPid
+        ? await api(`/api/playlists/${dest}/copy`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ from: fromPid, rows: list.map((x) => x.row || x.id) }),
+          })
+        : await api(`/api/playlists/${dest}/add`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              items: list.map((x) => ({
+                sid: x.sid || x.id, name: x.name, singers: x.singers, album: x.album,
+                cover: x.cover, duration: x.duration, ext: x.ext, lyric: x.lyric || '',
+              })),
+            }),
+          });
+      toast(d.added
+        ? `已加入 ${d.added} 首${d.skipped ? `，跳过 ${d.skipped} 首重复` : ''}`
+        : '这些歌已经在歌单里了');
       enterApp(await api('/api/me'));
     } catch (err) { toast(err.message); }
   };
-  setTimeout(() => document.addEventListener('click', () => { m.hidden = true; }, { once: true }), 0);
 }
+
+// 点菜单外面收起。只注册一次：以前每次打开都挂一个 {once:true} 监听，
+// 点「加入歌单」自己也会触发还没消费的旧监听，连点两次之后菜单就永远弹不出来了。
+document.addEventListener('click', (e) => {
+  const m = $('#menu');
+  if (!m.hidden && !e.target.closest('#menu, #batchadd, [data-act="add"], #npadd')) m.hidden = true;
+});
 
 /* ---------------- 播放队列 ---------------- */
 let stallTimer = null;
@@ -736,11 +869,46 @@ function paintMiniPlayer(t, pos, dur) {
   if (t.sid) $('#dltrack').href = `/api/download/${t.sid}`;
 }
 
+// 当前是不是连着 Wi-Fi：App 走原生桥（ConnectivityManager），老壳/浏览器退回 NetworkInformation
+function onWifiNetwork() {
+  try {
+    if (window.MusicHost && window.MusicHost.isWifi) return MusicHost.isWifi() === true;
+    const c = navigator.connection;
+    return !!(c && c.type === 'wifi');
+  } catch (e) { return false; }
+}
+
+// 初始化完成后要不要自动开播（规则见 player-timing.js，有 node 测试）
+function shouldAutoStart(d) {
+  return window.musicShouldAutoStart({
+    wifi: onWifiNetwork(),
+    offline: netDown,
+    wasPlaying: !!(d && d.playing),
+    savedAt: d ? Number(d.at) || 0 : 0,
+    now: Date.now(),
+  });
+}
+
+// 没有可接续的播放记录（或 Wi-Fi 自动开播时上次那首已经找不到）：从「每日推荐」开始，
+// 没有喜欢的歌就取第一个非空歌单；都没有就安静不播
+function startDefaultPlayback() {
+  const picks = dailyList();
+  if (picks.length) { playListItems(picks, 0, 'p', state.likesId); return; }
+  const pl = (state.playlists || []).find((p) => Number(p.count) > 0);
+  if (!pl) return;
+  api('/api/playlists/' + pl.id).then((d) => {
+    const songs = d.songs || [];
+    if (!songs.length || audio.src) return;
+    playListItems(songs, 0, 'p', pl.id);
+  }).catch(() => { /* 自动开播失败不打扰用户 */ });
+}
+
 async function restorePlayer() {
   let d = null;
   try { d = JSON.parse(localStorage.getItem(PLAYER_KEY) || 'null'); } catch (e) { d = null; }
   try { localStorage.removeItem('mq'); } catch (e) { /* 老格式清掉 */ }
-  if (!d) return;
+  const auto = shouldAutoStart(d);
+  if (!d) { if (auto) startDefaultPlayback(); return; }
 
   let idx = -1;
   if (d.plid) {
@@ -760,7 +928,7 @@ async function restorePlayer() {
   }
   if (idx < 0) {
     const t0 = d.sid ? d : (Array.isArray(d.queue) && d.queue[d.idx] ? d.queue[d.idx] : null);
-    if (!t0 || !t0.sid) return;
+    if (!t0 || !t0.sid) { if (auto) startDefaultPlayback(); return; }
     state.queue = [toQueueItem({
       id: t0.sid, sid: t0.sid, name: t0.name, singers: t0.singers,
       album: t0.album || '', cover: t0.cover || '', duration: t0.duration || 0,
@@ -768,13 +936,15 @@ async function restorePlayer() {
     state.idx = 0;
     state.origin = 0;
   }
+  state.shuf.order = [];      // 刷新恢复的队列：洗牌顺序下一首时重建
   renderQueue();
   const t = state.queue[state.idx];
   const dur = Number(d.dur) || Number(t.duration) || 0;
   restorePos = window.musicResumePosition(dur, Number(d.pos) || 0);
   paintMiniPlayer(t, restorePos, dur);
-  // 上次是在播的、而且是最近（6 小时内）才尝试自动接着放；被浏览器拦下就安静停在暂停态
-  if (d.playing && Date.now() - (Number(d.at) || 0) < 6 * 3600 * 1000) {
+  // 自动开播：Wi-Fi 下总是接着上次的队列/进度放；否则只在「上次正在放 + 6 小时内」续上。
+  // 被浏览器自动播放策略拦下就安静停在暂停态（quietPlayUntil 压掉那 2 秒的报错 toast）
+  if (auto) {
     quietPlayUntil = Date.now() + 2000;
     playAt(state.idx, restorePos);
   }
@@ -791,9 +961,7 @@ function armStall(ms = 20000) {
       audio.play().catch(() => {});
       armStall();
     } else {
-      toast('这个源太慢，自动下一首', 1600);
-      const n = nextIndex();
-      if (n >= 0) playAt(n);
+      skipToNext('这个源太慢，自动下一首');
     }
   }, ms);
 }
@@ -813,6 +981,8 @@ function playListItems(items, index, kind, origin = 0) {
   state.queue = items.map((x) => toQueueItem(x, kind));
   state.origin = Number(origin) || 0;   // 记下歌单来源，刷新后才能重建队列
   state.idx = -1;
+  state.shuf.order = [];                // 换了队列：洗牌顺序按新队列重建
+  lastPrefetchFrom = -1;
   renderQueue();
   playAt(index);
 }
@@ -850,6 +1020,7 @@ async function resolveThenPlay(i) {
     if (seq !== resolveSeq) return;         // 用户已经切走了
     t.sid = got.id;
     t.srcKey = got.source || '';
+    t._warmed = false;
     t.source_label = got.source_label || '';
     t.name = got.name || t.name;
     t.lyric = got.lyric || t.lyric || '';
@@ -857,68 +1028,181 @@ async function resolveThenPlay(i) {
     renderQueue();
     startTrack(i);
   } catch (err) {
-    if (seq === resolveSeq) {
-      toast(err.message);
-      setTimeout(() => { if (state.idx === i && state.idx < state.queue.length - 1) playAt(state.idx + 1); }, 1200);
-    }
+    if (seq !== resolveSeq) return;          // 用户已经切走了
+    if (err.status === 401) { toast('登录已过期，请重新登录'); return; }
+    skipToNext(`匹配音源失败：${err.message}，跳下一首`);
   }
 }
 
 const NEXT_PREPARE_SECONDS = 30;
+const PREFETCH_AHEAD = 3;      // 当前曲开播后，后台最多预热后面 3 首
 let nextPrepareTimer = 0;
 let nextPreparePair = '';
 let nextPreparedPair = '';
+let prefetchToken = 0;
+let lastPrefetchFrom = -1;
 
 function queuePair(i) {
   const current = state.queue[i];
-  const next = state.queue[i + 1];
+  const next = state.queue[upcomingIndex(i)];
   return current && next ? `${current.key || current.sid || i}:${next.key || next.sid || i + 1}` : '';
 }
 
-async function prepareNext(i, pair = queuePair(i)) {
-  const n = state.queue[i + 1];
-  if (!n || !pair || pair !== queuePair(i) || nextPreparedPair === pair || nextPreparePair === pair) return;
-  if (n._resolving) return;
-  if (n._lastPrepAttemptAt && Date.now() - n._lastPrepAttemptAt < 5000) return;
-  n._lastPrepAttemptAt = Date.now();
-  n._resolving = true;
-  nextPreparePair = pair;
+// 预热一首：有 sid 就让服务端下到缓存；sid 失效（410）就重解析一次
+async function warmTrack(t) {
+  if (!t || t._warming) return false;
+  if (t._warmed && t.sid) return true;
+  t._warming = true;
   try {
-    if (n.sid) {
+    if (t.sid) {
       try {
-        await api(`/api/warm/${encodeURIComponent(n.sid)}`, { method: 'POST' });
-        requestNextAudioMetrics(n.sid);
-        nextPreparedPair = pair;
-        return;
+        await api(`/api/warm/${encodeURIComponent(t.sid)}`, { method: 'POST' });
+        t._warmed = true;
+        requestNextAudioMetrics(t.sid);
+        return true;
       } catch (e) {
         if (e.status !== 410) throw e;
-        n.sid = '';
+        t.sid = '';
+        t._warmed = false;
       }
     }
     const got = await api('/api/resolve', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ row: n.row || 0, name: n.name, singers: n.singers,
-                             duration: Number(n.duration) || 0 }),
+      body: JSON.stringify({ row: t.row || 0, name: t.name, singers: t.singers,
+                             duration: Number(t.duration) || 0, warm: true }),
     });
-    if (pair !== queuePair(i)) return;
-    n.sid = got.id;
-    n.srcKey = got.source || '';
-    n.source_label = got.source_label || '';
-    n.name = got.name || n.name;
-    n.singers = got.singers || n.singers;
-    n.duration = Number(got.duration) || n.duration;
-    n.lyric = got.lyric || n.lyric || '';
+    t.sid = got.id;
+    t.srcKey = got.source || '';
+    t.source_label = got.source_label || '';
+    t.name = got.name || t.name;
+    t.singers = got.singers || t.singers;
+    t.duration = Number(got.duration) || t.duration;
+    t.lyric = got.lyric || t.lyric || '';
     renderQueue();
-    await api(`/api/warm/${encodeURIComponent(n.sid)}`, { method: 'POST' });
-    requestNextAudioMetrics(n.sid);
-    nextPreparedPair = pair;
+    await api(`/api/warm/${encodeURIComponent(t.sid)}`, { method: 'POST' });
+    t._warmed = true;
+    requestNextAudioMetrics(t.sid);
+    return true;
   } catch (e) {
-    // Keep playback uninterrupted; time updates retry with a five-second cooldown.
+    return false;   // 不打断播放，下次 timeupdate / 切歌再试
   } finally {
-    n._resolving = false;
+    t._warming = false;
+  }
+}
+
+async function prepareNext(i, pair = queuePair(i)) {
+  const n = state.queue[upcomingIndex(i)];
+  if (!n || !pair || pair !== queuePair(i) || nextPreparedPair === pair || nextPreparePair === pair) return;
+  if (n._warming || n._resolving) return;
+  if (n._lastPrepAttemptAt && Date.now() - n._lastPrepAttemptAt < 5000) return;
+  n._lastPrepAttemptAt = Date.now();
+  nextPreparePair = pair;
+  try {
+    if (await warmTrack(n)) nextPreparedPair = pair;
+  } finally {
     if (nextPreparePair === pair) nextPreparePair = '';
   }
+}
+
+// 当前曲开播后，按窗口依次预热后面最多 3 首；切歌 token 失效自动停
+async function prefetchUpcoming(i) {
+  if (netDown) return;
+  const token = ++prefetchToken;
+  // 随机播放按洗牌顺序取后面几首，否则顺延；不能拿 i+1..i+3 硬猜
+  const targets = state.loop === 'shuffle'
+    ? window.musicOrderAhead(state.shuf.order, shuffleSyncPos(), PREFETCH_AHEAD)
+    : window.musicPrefetchWindow(i, state.queue.length, PREFETCH_AHEAD);
+  const native = !!(window.MusicHost && window.MusicHost.prefetch);
+  for (const idx of targets) {
+    if (token !== prefetchToken || state.idx !== i) return;
+    const t = state.queue[idx];
+    if (!t) continue;
+    if (native) {
+      // App 内：原生层直接下到手机缓存；服务端缓存由这次 /api/stream 顺带写入
+      if (!t.sid) await resolveTrackOnly(t);
+      if (t.sid) prefetchToPhone(t.sid);
+    } else if (!t._warmed) {
+      await warmTrack(t);
+    }
+  }
+}
+
+/* ---------------- 后台补 sid ---------------- */
+// 导入的歌单每行都没有 sid，只有第一次播到才会 /api/resolve（等 3–4 秒「正在匹配音源…」），
+// 解析成功才写回 DB。随机播放到处跳，光靠「预热后面 3 首」覆盖不到，所以播放时按
+// 当前播放顺序一首首把空 sid 补上；每首一次上游搜索，限速慢慢来，切歌/暂停即停。
+const BACKFILL_GAP_MS = 5000;   // 每首之间留的空档，别把上游搜索打满
+const BACKFILL_MAX = 30;        // 一次播放期间最多补这么多首
+let backfillToken = 0;
+
+// 从当前这首往后排的播放顺序（随机=洗牌顺序，播完一轮回到开头）
+function playOrderFromCurrent() {
+  const n = state.queue.length;
+  const out = [];
+  if (!n) return out;
+  if (state.loop === 'shuffle') {
+    const order = state.shuf.order;
+    if (!order.length) return out;
+    const pos = shuffleSyncPos();
+    const from = pos < 0 ? 0 : pos + 1;
+    for (let k = 0; k < n; k++) out.push(order[(from + k) % n]);
+    return out;
+  }
+  for (let k = 1; k <= n; k++) out.push((state.idx + k) % n);
+  return out;
+}
+
+async function backfillSids(token) {
+  let done = 0;
+  for (const idx of playOrderFromCurrent()) {
+    if (token !== backfillToken || done >= BACKFILL_MAX || netDown || userPaused) return;
+    const t = state.queue[idx];
+    if (!t || !t.row || t.sid || t._sidTried) continue;   // 搜索结果的 sid 现成，不用补
+    t._sidTried = true;                                    // 每行只试一次，失败不反复打源
+    done += 1;
+    await resolveTrackOnly(t);                             // 成功时服务端会写回这一行的 sid
+    await new Promise((r) => setTimeout(r, BACKFILL_GAP_MS));
+  }
+}
+
+function startSidBackfill() {
+  backfillSids(++backfillToken);
+}
+
+async function resolveTrackOnly(t) {
+  if (!t || t.sid || t._resolving) return !!t.sid;
+  t._resolving = true;
+  try {
+    const got = await api('/api/resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ row: t.row || 0, name: t.name, singers: t.singers,
+                             duration: Number(t.duration) || 0, warm: true }),
+    });
+    t.sid = got.id;
+    t.srcKey = got.source || '';
+    t.source_label = got.source_label || '';
+    t.name = got.name || t.name;
+    t.singers = got.singers || t.singers;
+    t.duration = Number(got.duration) || t.duration;
+    t.lyric = got.lyric || t.lyric || '';
+    renderQueue();
+    return true;
+  } catch (e) {
+    return false;
+  } finally {
+    t._resolving = false;
+  }
+}
+
+// 让 Android 原生层把下一首也下到手机本地（浏览器里没有 MusicHost，自动忽略）
+function prefetchToPhone(sid) {
+  try {
+    if (window.MusicHost && MusicHost.prefetch) {
+      MusicHost.prefetch('/api/stream/' + encodeURIComponent(sid));
+    }
+  } catch (e) { /* 非 App 环境 */ }
 }
 
 function scheduleNextPreparation(i, useMediaTime = false) {
@@ -947,9 +1231,31 @@ function maybePrepareNext(i) {
   if (duration - (audio.currentTime || 0) <= NEXT_PREPARE_SECONDS) prepareNext(i);
 }
 
+// play() 被拒：源失效（410/404/CORS）先按同一 sid 重建一次，还不行再换源；
+// 自动播放策略和切歌打断直接忽略
+function handlePlayFailure(e, i) {
+  if (userPaused) return;
+  const t = state.queue[i];
+  const action = window.musicPlayErrorAction(e.name, !!(t && t._rebuildTried));
+  if (action === 'none') return;
+  if (!t) return;
+  if (netDown) { toast('网络已断开，恢复后继续播放', 2000); return; }
+  if (action === 'rebuild') {
+    t._rebuildTried = true;
+    audio.src = audioStreamUrl(t.sid, true);
+    audio.load();
+    audio.play().catch(() => {});   // 仍然失败就交给 audio.onerror 换源
+    return;
+  }
+  if (action === 'switch') { retryWithOtherSource(t); return; }
+  if (Date.now() >= quietPlayUntil) toast('播放失败：' + e.message);
+}
+
 function startTrack(i, shouldPlay = true) {
   const t = state.queue[i];
+  if (t) { t._netRetried = false; t._rebuildTried = false; }
   state.idx = i;
+  prefetchToken++;   // 切歌/换源：取消上一轮预热窗口
   clearTimeout(r128Timer);
   r128RequestToken++;
   const wantsAudioGraph = audioProcessingEnabled() || !!(audioFx && audioFx.hasContext());
@@ -968,7 +1274,8 @@ function startTrack(i, shouldPlay = true) {
     audio.crossOrigin = '';
   }
   audio.src = audioStreamUrl(t.sid);
-  if (shouldPlay) audio.play().catch((e) => { if (Date.now() >= quietPlayUntil) toast('播放失败：' + e.message); });
+  // 切歌/换源会 abort 上一次 play()（AbortError），这是正常中断，不该弹「播放失败」
+  if (shouldPlay) audio.play().catch((e) => handlePlayFailure(e, i));
   else audio.load();
   if (shouldPlay) scheduleNextPreparation(i, false);
   clearTimeout(stallTimer);
@@ -1002,16 +1309,83 @@ function renderQueue() {
   if (cur) cur.scrollIntoView({ block: 'nearest' });
 }
 
+/* 随机播放：整轮一条伪随机顺序，而不是每首都现抽 */
+// 以前 nextIndex() 用 Math.random() 现抽下一首，预取「后面 3 首」纯粹是乱猜；
+// 现在一轮队列用 seed 生成固定排列，顺序不变，预取就能按真实播放顺序缓存。
+function shuffleReset(keepIdx) {
+  const n = state.queue.length;
+  state.shuf.seed = (Math.random() * 4294967296) >>> 0 || 1;
+  state.shuf.order = n ? window.musicShuffleOrder(n, state.shuf.seed, keepIdx) : [];
+  state.shuf.pos = 0;
+}
+
+// 把顺序游标同步到当前这首歌（用户直接点了某一首就跟着他）
+function shuffleSyncPos() {
+  const s = state.shuf;
+  const n = state.queue.length;
+  if (!n) return -1;
+  if (state.idx < 0) { s.pos = -1; return -1; }          // 还没开播：第一首就是 order[0]
+  if (s.order.length !== n) { shuffleReset(state.idx); return s.pos; }
+  const at = s.order.indexOf(state.idx);
+  if (at >= 0) s.pos = at;
+  else shuffleReset(state.idx);                          // 队列换了，按当前这首重建
+  return s.pos;
+}
+
+function shuffleStep(dir) {
+  const n = state.queue.length;
+  if (!n) return -1;
+  shuffleSyncPos();
+  const s = state.shuf;
+  s.pos = (s.pos + dir + n) % n;      // 一轮放完回到开头（列表循环）
+  return s.order[s.pos];
+}
+
 function nextIndex() {
   const n = state.queue.length;
   if (!n) return -1;
-  if (state.loop === 'shuffle') {
-    if (n === 1) return 0;
-    let r = state.idx;
-    while (r === state.idx) r = Math.floor(Math.random() * n);
-    return r;
-  }
+  if (state.loop === 'shuffle') return shuffleStep(1);
   return state.idx + 1 >= n ? 0 : state.idx + 1;   // 列表循环：到底回到第一首
+}
+
+// 真正的「后面第 offset 首」：随机播放时是洗牌顺序里的下一首，且不动游标。
+// 预热下一首 / R128 提前测都给这里，别再拿 idx+1 硬猜。
+function upcomingIndex(i = state.idx, offset = 1) {
+  const n = state.queue.length;
+  if (!n) return -1;
+  if (state.loop === 'shuffle' && Number(i) === state.idx) {
+    const pos = shuffleSyncPos();
+    if (pos < 0) {
+      // 老车机 WebView 是 Chrome 75，解析不了 ?? / ?. —— 这里别用新语法
+      const first = state.shuf.order.length ? state.shuf.order[0] : -1;
+      return offset === 1 ? first : -1;
+    }
+    return state.shuf.order[(pos + offset) % n];
+  }
+  const from = Number(i);
+  if (!Number.isFinite(from)) return -1;
+  return (from + offset + n) % n;
+}
+
+// 连续自动跳过：一首坏歌不能拖停整张列表；连续多首都失败才停，避免无限空转
+let skipStreak = 0;
+let netDown = navigator.onLine === false;
+const SKIP_STREAK_CAP = 5;
+
+function skipToNext(reason) {
+  if (userPaused) return;          // 用户已经暂停：后台错误不能把播放器重新拉起来
+  const total = state.queue.length;
+  if (!total) return;
+  if (netDown) { toast('网络已断开，恢复后继续播放', 2200); return; }
+  skipStreak += 1;
+  if (window.musicSkipExceeded(skipStreak, total, SKIP_STREAK_CAP)) {
+    skipStreak = 0;
+    toast('连续多首都失败了，已暂停；检查网络后再点播放', 2600);
+    return;
+  }
+  toast(reason, 1600);
+  const n = nextIndex();
+  if (n >= 0) setTimeout(() => { if (!userPaused) playAt(n); }, 400);
 }
 
 $('#qlist').addEventListener('click', (e) => {
@@ -1053,6 +1427,7 @@ function applyLoop() {
 }
 $('#loop').onclick = () => {
   state.loop = LOOP_NEXT[state.loop] || 'list';
+  if (state.loop === 'shuffle') shuffleReset(state.idx);   // 进随机模式：当前这首排最前，后面重新洗
   applyLoop();
   toast({ list: '列表循环', one: '单曲循环', shuffle: '随机播放' }[state.loop], 1100);
 };
@@ -1060,13 +1435,8 @@ $('#loop').onclick = () => {
 /* ---------------- 首页 & 底部 Tab ---------------- */
 function dailySeed() { const d = new Date(); return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate(); }
 
-function seededShuffle(arr, seed) {
-  let s = seed >>> 0;
-  const rnd = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
-  const a = arr.slice();
-  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
-  return a;
-}
+// 同一个 seed 得到同一个排列；实现放在 player-timing.js（有 node 测试）
+function seededShuffle(arr, seed) { return window.musicSeededShuffle(arr, seed); }
 
 const dailyList = () => seededShuffle(state.likesSongs || [], dailySeed()).slice(0, 30);
 
@@ -1252,7 +1622,7 @@ function openMe() {
 }
 $('#meimport').onclick = () => openImport();
 $('#mecreate').onclick = () => openPlBox();
-$('#melogout').onclick = async () => { await fetch('/api/logout', { method: 'POST' }); location.reload(); };
+$('#melogout').onclick = async () => { await doLogout(); location.reload(); };
 
 /* ---------------- 批量管理 ---------------- */
 function toggleSel(key) {
@@ -1292,7 +1662,8 @@ function updateBatchBar() {
 function currentSourceItems() {
   const all = state.view === 'pl' ? state.psongs : state.results;
   return [...state.sel].map((k) => {
-    if (k.startsWith('s')) return state.results.find((x) => 's' + x.id === k);
+    // key 统一按字符串比：全选历史上有过数字 key，数字没有 startsWith 会直接抛错
+    if (String(k).startsWith('s')) return state.results.find((x) => 's' + x.id === String(k));
     return state.psongs.find((x) => String(x.id) === String(k));
   }).filter(Boolean);
 }
@@ -1301,7 +1672,9 @@ $('#batbtn').onclick = () => setBatch(!state.batch);
 $('#batchcancel').onclick = () => setBatch(false);
 $('#batchall').onclick = () => {
   const all = state.view === 'pl' ? state.psongs : state.results;
-  const keys = all.map((x) => (state.view === 'pl' ? x.id : 's' + x.id));
+  // 行 key 一律是字符串（行渲染时写进 data-key），这里也必须给字符串，
+  // 否则 sel 里混进数字：数量翻倍、currentSourceItems 还会抛错
+  const keys = all.map((x) => String(state.view === 'pl' ? x.id : 's' + x.id));
   if (state.sel.size === keys.length) state.sel.clear();
   else keys.forEach((k) => state.sel.add(k));
   rerenderList();
@@ -1310,7 +1683,7 @@ $('#batchall').onclick = () => {
 $('#batchadd').onclick = (e) => {
   const items = currentSourceItems();
   if (!items.length) return;
-  openAddMenu(e.currentTarget, items);
+  openAddMenu(e.currentTarget, items, { fromPid: state.view === 'pl' ? state.plid : 0 });
 };
 $('#batchdel').onclick = async () => {
   if (state.view !== 'pl' || !state.sel.size) return;
@@ -1561,6 +1934,12 @@ function closeNp() { $('#np').classList.remove('open'); }
 $('#npclose').onclick = closeNp;
 $('#lyricToggle').onclick = () => applyPlayerView(state.playerView === 'lyrics' ? 'cover' : 'lyrics');
 $('#npqueue').onclick = () => { closeNp(); setQueue(true); };
+$('#npadd').onclick = (e) => {
+  const t = state.queue[state.idx];
+  if (!t) return toast('还没在播放');
+  // 队列来自歌单时走 copy：服务端按行号取原始记录，sid/歌词不会丢
+  openAddMenu(e.currentTarget, t, { fromPid: state.origin && t.row ? state.origin : 0 });
+};
 $('#npprev').onclick = () => $('#prev').click();
 $('#npnext').onclick = () => $('#next').click();
 $('#npplay').onclick = () => $('#play').click();
@@ -1667,7 +2046,7 @@ const hostProgress = (() => {
 
 audio.onloadedmetadata = () => {
   scheduleNextPreparation(state.idx, true);
-  if (audioPrefs.r128) requestNextAudioMetrics((state.queue[state.idx + 1] || {}).sid);
+  if (audioPrefs.r128) requestNextAudioMetrics((state.queue[upcomingIndex()] || {}).sid);
   if (rejectShortMatch()) return;      // 短片段：换源去，别再定位
   // 断流换源后回到原来的进度，别从头再放一遍
   const at = window.musicResumePosition(audio.duration, pendingResume);
@@ -1686,9 +2065,8 @@ function rejectShortMatch() {
   const real = Number(audio.duration) || 0;
   t._short = (t._short || 0) + 1;
   if (t._short > 2) {
-    toast('几个源时长都对不上，跳下一首', 1800);
-    const n = nextIndex();
-    if (n >= 0) setTimeout(() => playAt(n), 300);
+    t._short = 0;
+    skipToNext('几个源时长都对不上，跳下一首');
     return true;
   }
   toast(expected > 0
@@ -1713,8 +2091,9 @@ if ('mediaSession' in navigator) {
   bind('pause', () => $('#play').click());
   bind('previoustrack', () => $('#prev').click());
   bind('nexttrack', () => $('#next').click());
-  bind('stop', () => { if (!audio.paused) audio.pause(); });
+  bind('stop', () => { userPaused = true; if (!audio.paused) audio.pause(); });
 }
+let userPaused = false;   // 用户主动暂停：来电/切后台回来不要自动续播
 $('#play').onclick = () => {
   if (!audio.src) {
     if (!state.queue.length) return;
@@ -1723,9 +2102,35 @@ $('#play').onclick = () => {
     playAt(i, pos);
     return;
   }
-  audio.paused ? audio.play() : audio.pause();
+  if (!audio.paused) { userPaused = true; audio.pause(); return; }
+  userPaused = false;
+  resumeCurrent();
 };
-$('#prev').onclick = () => playAt(state.idx > 0 ? state.idx - 1 : Math.max(0, state.queue.length - 1));
+
+// 来电/切后台后 WebView 的 <audio> 可能已经进了错误态，play() 不会自己恢复
+function resumeCurrent() {
+  if (state.idx < 0 || !state.queue.length) return;
+  if (audio.error) {
+    toast('重新加载当前歌曲…', 1200);
+    playAt(state.idx, Number(audio.currentTime) || 0);
+    return;
+  }
+  audio.play().catch((e) => {
+    if (e.name === 'AbortError') return;
+    handlePlayFailure(e, state.idx);
+  });
+  // play() 既不报错也不出声（缓冲被系统掐断）：1.5 秒后重建当前源
+  setTimeout(() => {
+    if (audio.paused && audio.readyState === 0 && !document.hidden) {
+      playAt(state.idx, Number(audio.currentTime) || 0);
+    }
+  }, 1500);
+}
+$('#prev').onclick = () => {
+  const p = state.loop === 'shuffle' ? shuffleStep(-1)
+    : (state.idx > 0 ? state.idx - 1 : Math.max(0, state.queue.length - 1));
+  if (p >= 0) playAt(p);
+};
 $('#next').onclick = () => { const n = nextIndex(); if (n >= 0) playAt(n); };
 let lastAdvanceFrom = null;
 function onTrackEnd() {
@@ -1770,6 +2175,10 @@ audio.onpause = () => {
   savePlayer(true);
 };
 audio.onplay = () => {
+  userPaused = false;
+  // 每次真正开播都清掉「这首已经处理过结束」的标记：单曲循环、单曲队列（最近播放点一首）、
+  // 手动重播刚放完的那首，才能继续自动接下一首
+  lastAdvanceFrom = null;
   $('#playpath').setAttribute('d', ICON.pause);
   $('#npplaypath').setAttribute('d', ICON.pause);
   hostPlay(true);
@@ -1779,19 +2188,27 @@ audio.onplay = () => {
 audio.oncanplay = () => clearTimeout(stallTimer);
 audio.onplaying = () => {
   clearTimeout(stallTimer);
+  skipStreak = 0;         // 真的放出声了：连续失败计数归零
   const t = state.queue[state.idx];
-  if (t) t._tries = 0;   // 真的放出声了才算重试成功，别让几次抖动把重试次数耗光
+  if (t) { t._tries = 0; t._netRetried = false; t._rebuildTried = false; }   // 真的放出声了才算重试成功，别让几次抖动把重试次数耗光
+  // 开播即预热后 3 首；预热走服务端/CDN，不占客户端播放带宽
+  if (lastPrefetchFrom !== state.idx) {
+    lastPrefetchFrom = state.idx;
+    prefetchUpcoming(state.idx);
+  }
+  startSidBackfill();   // 顺手把这一轮里还没 sid 的行一首首补上，随机跳时才不用现解析
 };
 async function retryWithOtherSource(t, keepSource) {
+  if (userPaused) return;          // 用户暂停后不要再换源/跳歌
+  if (netDown) return;   // 断网时不烧重试次数、也不跳歌，等网络恢复
   const step = window.musicRetryStep(t._retrying, t._tries);
   if (step === 'busy') return;   // 同一次故障可能连发多个 error，只处理一个
   t._retrying = true;
   try {
     t._tries = (t._tries || 0) + 1;
     if (step === 'skip') {
-      toast('换了几个源都不行，跳下一首', 1600);
-      const n = nextIndex();
-      if (n >= 0) setTimeout(() => playAt(n), 400);
+      t._tries = 0;                    // 循环回来时还能再试
+      skipToNext('换了几个源都不行，跳下一首');
       return;
     }
     // 只是这个文件不对（试听片段/时长差太多）就别封整个源，只排除这一条
@@ -1807,12 +2224,14 @@ async function retryWithOtherSource(t, keepSource) {
     });
     t.sid = got.id;
     t.srcKey = got.source || '';
+    t._warmed = false;
     t.source_label = got.source_label || '';
     t.duration = Number(got.duration) || t.duration;   // 换了源，标称时长也跟着换
     t.lyric = got.lyric || t.lyric || '';
     if (state.queue[state.idx] === t) startTrack(state.idx);
   } catch (e) {
-    toast(e.message);
+    if (e.status === 401) { toast('登录已过期，请重新登录'); return; }
+    skipToNext(`换源失败：${e.message}，跳下一首`);
   } finally {
     t._retrying = false;
   }
@@ -1820,8 +2239,18 @@ async function retryWithOtherSource(t, keepSource) {
 
 audio.onerror = () => {
   if (!audio.src) return;
+  if (userPaused) return;          // 暂停期间的媒体错误不触发换源/跳歌
   const t = state.queue[state.idx];
-  if (t) retryWithOtherSource(t);
+  if (!t) return;
+  if (netDown) { toast('网络已断开，恢复后继续播放', 2000); return; }
+  // MEDIA_ERR_NETWORK：先原地址带 cache-bust 重下一次，通常能挺过瞬时抖动，不用急着换源
+  if (audio.error && audio.error.code === 2 && !t._netRetried) {
+    t._netRetried = true;
+    audio.src = audioStreamUrl(t.sid, true);
+    audio.play().catch(() => {});
+    return;
+  }
+  retryWithOtherSource(t);
 };
 audio.ontimeupdate = () => {
   const p = audio.duration ? (audio.currentTime / audio.duration) * 100 : 0;
@@ -1958,6 +2387,93 @@ try {
 } catch (e) { /* ignore */ }
 
 document.addEventListener('pagehide', () => savePlayer(true));
-document.addEventListener('visibilitychange', () => { if (document.hidden) savePlayer(true); });
+window.addEventListener('offline', () => {
+  netDown = true;
+  toast('网络已断开，恢复后会自动继续', 2400);
+});
+window.addEventListener('online', () => {
+  netDown = false;
+  if (userPaused || !audio.src || !audio.paused || audio.ended || !state.queue.length) return;
+  resumeCurrent();
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { savePlayer(true); return; }
+  // 来电/切后台结束时系统只会暂停媒体，不会通知页面：这里自己续上
+  if (!window.musicShouldResume({ hasSrc: !!audio.src, paused: audio.paused, ended: audio.ended,
+                                  userPaused, hasQueue: state.queue.length > 0 })) return;
+  resumeCurrent();
+});
+
+/* ---------------- MCP / AI 接入 ---------------- */
+function mcpCopy(text, okMsg) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => toast(okMsg || '已复制'))
+      .catch(() => toast('复制失败，请手动选中'));
+  } else toast('当前环境不支持一键复制');
+}
+
+async function loadMcpTokens() {
+  const box = $('#mcptokens');
+  if (!box) return;
+  try {
+    const d = await api('/api/mcp/tokens');
+    const ts = d.tokens || [];
+    box.innerHTML = ts.length ? ts.map((t) => {
+      const created = t.created ? new Date(t.created * 1000).toLocaleDateString() : '';
+      const used = t.last_used ? new Date(t.last_used * 1000).toLocaleString() : '未使用';
+      return `<div class="pl-row"><span class="pl-item"><span>${esc(t.name || '未命名客户端')}</span>`
+        + `<i>${esc(created)} · 最近 ${esc(used)}</i></span>`
+        + `<button class="pl-del" data-revoke="${t.id}" title="撤销">✕</button></div>`;
+    }).join('') : '<div class="modal-msg" style="margin:0">还没有配对的客户端</div>';
+    box.onclick = async (e) => {
+      const b = e.target.closest('[data-revoke]');
+      if (!b) return;
+      try {
+        await api(`/api/mcp/tokens/${b.dataset.revoke}`, { method: 'DELETE' });
+        toast('已撤销');
+        loadMcpTokens();
+      } catch (err) { toast(err.message); }
+    };
+  } catch (err) {
+    box.innerHTML = `<div class="modal-msg err">${esc(err.message)}</div>`;
+  }
+}
+
+function openMcp() {
+  $('#mcpbox').classList.add('show');
+  $('#mcpout').innerHTML = '';
+  $('#mcpendpoint').textContent = location.origin + '/mcp/';
+  loadMcpTokens();
+}
+
+// 旧缓存里的 index.html 可能还没有 MCP 弹窗，绑定前必须判空，否则整页脚本挂掉
+const mcpBtn = $('#mcpbtn');
+if (mcpBtn) {
+$('#mcpclose').onclick = () => $('#mcpbox').classList.remove('show');
+$('#mcpbox').onclick = (e) => { if (e.target.id === 'mcpbox') $('#mcpbox').classList.remove('show'); };
+$('#mcpcopyep').onclick = () => mcpCopy($('#mcpendpoint').textContent, 'MCP 地址已复制');
+$('#mcpgen').onclick = async () => {
+  try {
+    const d = await api('/api/mcp/code', { method: 'POST' });
+    const left = Math.max(1, Math.round((d.expires_at - Date.now() / 1000) / 60));
+    const cmd = `curl -X POST ${d.pair_url} -H 'Content-Type: application/json' -d '{"code":"${d.code}"}'`;
+    $('#mcpout').innerHTML = `配对码：<b style="font-size:21px;letter-spacing:4px;color:var(--text)">${esc(d.code)}</b>`
+      + `<br>${left} 分钟内有效，只能用一次。交给 AI 执行：<br><code style="word-break:break-all">${esc(cmd)}</code>`
+      + `<br><button id="mcpgencopy" class="ghost small" style="margin-top:8px">复制命令</button>`;
+    $('#mcpgencopy').onclick = () => mcpCopy(cmd, '命令已复制');
+  } catch (err) { toast(err.message); }
+};
+$('#mcptoken').onclick = async () => {
+  try {
+    const d = await api('/api/mcp/token', { method: 'POST' });
+    $('#mcpout').innerHTML = `token（只显示这一次，客户端填 <code>Authorization: Bearer …</code>）：`
+      + `<br><code style="word-break:break-all">${esc(d.token)}</code>`
+      + `<br><button id="mcpcopytk" class="ghost small" style="margin-top:8px">复制 token</button>`;
+    $('#mcpcopytk').onclick = () => mcpCopy(d.token, 'token 已复制');
+    loadMcpTokens();
+  } catch (err) { toast(err.message); }
+};
+mcpBtn.onclick = openMcp;
+}
 
 boot();

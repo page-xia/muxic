@@ -7,6 +7,7 @@ import re
 import secrets
 import sqlite3
 import time
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -42,6 +43,22 @@ CREATE TABLE IF NOT EXISTS songs(
   UNIQUE(playlist_id, title, singers)
 );
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS mcp_codes(
+  code TEXT PRIMARY KEY,
+  uid INTEGER NOT NULL,
+  created REAL NOT NULL,
+  expires REAL NOT NULL,
+  used INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS mcp_tokens(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  token_hash TEXT UNIQUE NOT NULL,
+  uid INTEGER NOT NULL,
+  name TEXT DEFAULT '',
+  created REAL NOT NULL,
+  last_used REAL,
+  revoked INTEGER DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS audio_metrics(
   sid TEXT PRIMARY KEY,
   integrated_lufs REAL NOT NULL,
@@ -50,6 +67,14 @@ CREATE TABLE IF NOT EXISTS audio_metrics(
   analyzed_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_songs_pl ON songs(playlist_id);
+CREATE TABLE IF NOT EXISTS devices(
+  k TEXT PRIMARY KEY,
+  uid INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  created REAL NOT NULL,
+  last_seen REAL
+);
+CREATE INDEX IF NOT EXISTS idx_devices_uid ON devices(uid);
 """
 
 
@@ -112,6 +137,68 @@ def set_audio_metric(sid: str, integrated_lufs: float, true_peak_db: float,
         )
 
 
+# ---------- MCP：一次性配对码 + Bearer token ----------
+MCP_CODE_TTL = 600
+_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # 去掉 0/O/1/I 这类易混字符
+
+
+def mcp_issue_code(uid: int, ttl: int = MCP_CODE_TTL):
+    code = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(8))
+    now = time.time()
+    with conn() as c:
+        c.execute("INSERT INTO mcp_codes(code,uid,created,expires,used) VALUES(?,?,?,?,0)",
+                  (code, uid, now, now + ttl))
+    return code, int(now + ttl)
+
+
+def mcp_redeem_code(code: str):
+    """配对码一次性使用：过期/已用/不存在都返回 None。"""
+    code = (code or "").strip().upper()
+    if not code:
+        return None
+    now = time.time()
+    with conn() as c:
+        row = c.execute("SELECT uid, expires, used FROM mcp_codes WHERE code=?", (code,)).fetchone()
+        if not row or row["used"] or row["expires"] < now:
+            return None
+        c.execute("UPDATE mcp_codes SET used=1 WHERE code=?", (code,))
+        return int(row["uid"])
+
+
+def mcp_new_token(uid: int, name: str = ""):
+    raw = "mcp_" + secrets.token_urlsafe(24)
+    h = hashlib.sha256(raw.encode()).hexdigest()
+    with conn() as c:
+        c.execute("INSERT INTO mcp_tokens(token_hash,uid,name,created,last_used,revoked) "
+                  "VALUES(?,?,?,?,NULL,0)", (h, uid, (name or "")[:40], time.time()))
+    return raw
+
+
+def mcp_uid_by_token(raw: str) -> int:
+    if not raw:
+        return 0
+    h = hashlib.sha256(raw.encode()).hexdigest()
+    with conn() as c:
+        row = c.execute("SELECT id, uid FROM mcp_tokens WHERE token_hash=? AND revoked=0", (h,)).fetchone()
+        if not row:
+            return 0
+        c.execute("UPDATE mcp_tokens SET last_used=? WHERE id=?", (time.time(), row["id"]))
+        return int(row["uid"])
+
+
+def mcp_list_tokens(uid: int):
+    with conn() as c:
+        rows = c.execute("SELECT id, name, created, last_used FROM mcp_tokens "
+                         "WHERE uid=? AND revoked=0 ORDER BY id DESC", (uid,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def mcp_revoke_token(uid: int, tid: int) -> bool:
+    with conn() as c:
+        cur = c.execute("UPDATE mcp_tokens SET revoked=1 WHERE id=? AND uid=?", (tid, uid))
+        return cur.rowcount > 0
+
+
 def secret_key() -> bytes:
     """签名密钥持久化在库里，重启后 cookie 仍有效。"""
     v = meta_get("secret")
@@ -170,6 +257,38 @@ def get_user_by_id(uid: int):
     with conn() as c:
         row = c.execute("SELECT id, phone FROM users WHERE id=?", (uid,)).fetchone()
     return dict(row) if row else None
+
+
+# ---------- devices（卸载重装免登录） ----------
+# 存的是凭据的 HMAC，不是明文：App 端凭据是 ANDROID_ID，web 端是服务端签的随机 token。
+def _device_hash(kind: str, secret: str) -> str:
+    return hmac.new(secret_key(), f"{kind}:{secret}".encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def bind_device(kind: str, secret: str, uid: int) -> None:
+    """把设备凭据绑到账号。同一凭据再登别的号会覆盖，一台设备只留一条。"""
+    k = _device_hash(kind, secret)
+    now = time.time()
+    with conn() as c:
+        c.execute("INSERT INTO devices(k, uid, kind, created, last_seen) VALUES(?,?,?,?,?) "
+                  "ON CONFLICT(k) DO UPDATE SET uid=excluded.uid, last_seen=excluded.last_seen",
+                  (k, uid, kind, now, now))
+
+
+def device_uid(kind: str, secret: str):
+    k = _device_hash(kind, secret)
+    with conn() as c:
+        row = c.execute("SELECT uid FROM devices WHERE k=?", (k,)).fetchone()
+        if not row:
+            return None
+        c.execute("UPDATE devices SET last_seen=? WHERE k=?", (time.time(), k))
+        return row["uid"]
+
+
+def unbind_device(kind: str, secret: str) -> None:
+    k = _device_hash(kind, secret)
+    with conn() as c:
+        c.execute("DELETE FROM devices WHERE k=?", (k,))
 
 
 # ---------- playlists ----------
@@ -231,11 +350,23 @@ def playlist_songs(pid: int, limit=3000):
     return [dict(r) for r in rows]
 
 
+def _song_key(title, singers):
+    """判重用：全角/半角、空格、大小写都不算不同歌（各音源同一首常差这些）。"""
+    def n(s):
+        return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(s or ""))).lower()
+    return n(title), n(singers)
+
+
 def add_songs(pid: int, songs):
     """songs: [{sid?, name, singers, album, cover, duration, ext?}]，重复的跳过。"""
     added = 0
     with conn() as c:
+        have = {_song_key(r["title"], r["singers"]) for r in
+                c.execute("SELECT title, singers FROM songs WHERE playlist_id=?", (pid,))}
         for s in songs:
+            key = _song_key(s.get("name"), s.get("singers"))
+            if key in have:
+                continue
             try:
                 c.execute(
                     "INSERT INTO songs(playlist_id, sid, title, singers, album, cover, duration, lyric, ext, added_at) "
@@ -243,9 +374,27 @@ def add_songs(pid: int, songs):
                     (pid, s.get("sid", ""), s["name"], s.get("singers", ""), s.get("album", ""),
                      s.get("cover", ""), int(s.get("duration") or 0), s.get("lyric", "") or "", s.get("ext", ""), time.time()))
                 added += 1
+                have.add(key)
             except sqlite3.IntegrityError:
                 continue
     return added
+
+
+def songs_for_copy(pid: int, rows):
+    """按行 id 取出原始记录，用于批量复制到另一个歌单。
+
+    前端曾把行号当 sid 传进来（复制后 sid 变成行 id，播放端每次都要重解析），
+    所以复制统一走服务端取原始字段。
+    """
+    ids = [int(x) for x in rows if str(x).isdigit()]
+    if not ids:
+        return []
+    q = ",".join("?" * len(ids))
+    with conn() as c:
+        rs = c.execute(
+            "SELECT sid, title AS name, singers, album, cover, duration, lyric, ext "
+            f"FROM songs WHERE playlist_id=? AND id IN ({q})", [pid] + ids).fetchall()
+    return [dict(r) for r in rs]
 
 
 def own_song(uid: int, row_id: int):
@@ -254,6 +403,15 @@ def own_song(uid: int, row_id: int):
             "SELECT s.id, s.sid, s.title AS name, s.singers, s.album, s.cover, s.duration, s.lyric, s.ext "
             "FROM songs s JOIN playlists p ON p.id=s.playlist_id WHERE s.id=? AND p.user_id=?",
             (row_id, uid)).fetchone()
+    return dict(row) if row else None
+
+
+def song_by_sid(sid: str):
+    """CDN 回源兜底：内存记录过期后，用 sid 反查歌名/歌手/时长重新解析。"""
+    with conn() as c:
+        row = c.execute(
+            "SELECT title AS name, singers, album, cover, duration, ext "
+            "FROM songs WHERE sid=? LIMIT 1", (sid,)).fetchone()
     return dict(row) if row else None
 
 

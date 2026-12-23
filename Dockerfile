@@ -6,11 +6,11 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
-
 COPY requirements.txt .
-RUN pip install -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple/ \
- && pip install oss2 -i https://mirrors.aliyun.com/pypi/simple/
+COPY wheels /wheels
+RUN pip install /wheels/imageio_ffmpeg-*.whl /wheels/av-*.whl --no-deps \
+ && pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple \
+ && pip install oss2 -i https://pypi.tuna.tsinghua.edu.cn/simple
 
 COPY app ./app
 COPY web ./web

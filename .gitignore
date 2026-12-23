@@ -12,6 +12,9 @@ musicdl_outputs/
 # 个人数据（歌单种子、推荐）与凭据
 data/playlists.json
 data/recommend.json
+data/app.db
+data/app.db-wal
+data/app.db-shm
 .env
 .env.*
 !.env.example

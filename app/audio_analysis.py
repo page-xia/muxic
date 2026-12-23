@@ -28,10 +28,16 @@ _failed_until = {}
 
 def ffmpeg_path():
     configured = os.environ.get("FFMPEG_BIN")
-    path = configured or shutil.which("ffmpeg")
-    if not path:
-        raise FileNotFoundError("ffmpeg is not installed")
-    return path
+    if configured:
+        return configured
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception as err:
+        raise FileNotFoundError("ffmpeg is not installed") from err
 
 
 def ffmpeg_available():
